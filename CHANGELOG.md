@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0
+## 0.7.0 — 2026-12-09 (GitHub release and npm)
 
 The PR page tells the story of a PR: the problem it solves, the journey in plain words, then each API step by
 step down to the database fields it writes.
