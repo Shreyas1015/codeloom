@@ -24,7 +24,7 @@ function ownsArrows(t: EventTarget | null): boolean {
 export function JourneyScreen({ id, stop, tab = "lanes" }: { id: string; stop?: number; tab?: JourneyTab }) {
   const { data, error, isPending } = useJourney(id);
   const overview = useOverview();
-  const navigate = useNavigate();
+  const navigate = useNavigate({ from: "/journeys/$id" });
   const model = useMemo(() => (data ? buildJourneyModel(data) : undefined), [data]);
   const count = model?.stops.length ?? 0;
   const selected = count === 0 ? undefined : stop !== undefined && stop >= 1 && stop <= count ? stop : 1;

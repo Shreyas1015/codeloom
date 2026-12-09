@@ -88,6 +88,13 @@ export interface TourSearch {
    * Tour mode itself, so it lands right even when `stop` (the tour file's own order) does not match. */
   stopId?: string;
 }
+/** The This PR page's open tab (none = Overview) and open API (APIs tab; none = the first). */
+export type ReviewTab = "overview" | "apis" | "database" | "deploy";
+export interface ReviewSearch {
+  tab?: ReviewTab;
+  api?: string;
+}
+const isReviewTab = (v: unknown): v is ReviewTab => v === "overview" || v === "apis" || v === "database" || v === "deploy";
 export interface MapSearch {
   repo?: string;
   dir?: string;
@@ -113,6 +120,10 @@ const reviewRoute = createRoute({
   // redirecting to Review once a snapshot is detected.
   beforeLoad: () => {
     if (!isSnapshot()) throw redirect({ to: "/" });
+  },
+  validateSearch: (s: Record<string, unknown>): ReviewSearch => {
+    const api = str(s.api);
+    return { ...(isReviewTab(s.tab) ? { tab: s.tab } : {}), ...(api !== undefined ? { api } : {}) };
   },
   component: ReviewRoute,
 });

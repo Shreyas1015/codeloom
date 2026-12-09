@@ -7,8 +7,8 @@ import { runIndex } from "../packages/cli/dist/commands/index-cmd.js";
 import { runSnapshot } from "../packages/cli/dist/commands/snapshot.js";
 import { chainId } from "../packages/cli/dist/linker/chains.js";
 import { saveJourneysTool } from "../packages/cli/dist/mcp/tools/journeys.js";
-import { buildCheckPacket } from "../packages/cli/dist/review/packet.js";
-import { rememberPacket, savePrReview } from "../packages/cli/dist/review/saved.js";
+import { prCheckPacketTool } from "../packages/cli/dist/mcp/tools/pr-review.js";
+import { savePrReview } from "../packages/cli/dist/review/saved.js";
 import { commitChange, git, materializeSingleRepoDemoShop, serveSnapshot, type StaticSite } from "./workspace";
 
 // This PR review maps' hosted snapshot (design §7): a real `codeloom snapshot` of demo-shop after a commit
@@ -55,12 +55,13 @@ test.beforeAll(async () => {
 
   // Claude's checked review of this head (what `codeloom pr --check` saves through save_pr_review), so the page
   // opens on the checked summary.
-  const packet = buildCheckPacket(repoRoot, "main");
-  rememberPacket(repoRoot, packet);
+  // The check packet tool keeps the story facts the saved story is checked against.
+  const packet = prCheckPacketTool(repoRoot, { base: "main" }) as { head: string };
   savePrReview(repoRoot, {
     head: packet.head,
     whatItDoes: "Creating a customer now requires an email instead of writing an audit log row.",
     codeToCheck: [{ name: "CustomerService.create", note: "the audit log insert is gone" }],
+    story: {},
   });
 
   // `codeloom snapshot --base main --out <dir>`: the full static site (data + dashboard assets +
@@ -108,15 +109,21 @@ test("a hosted PR snapshot: This PR screen, the diff, rail navigation, hash relo
   await expect(banner).toHaveText(/^Snapshot · commit [0-9a-f]{7} vs main · read-only$/);
 
   const screen = page.getByTestId("screen-review");
-  await expect(screen.getByRole("heading", { level: 1, name: "What this PR touches" })).toBeVisible();
+  // 0.7: the story page — the PR's title, the four tabs, the older sections under a collapsed "For reviewers"
+  await expect(screen.getByRole("heading", { level: 1, name: "edit CustomerService.create" })).toBeVisible();
+  const tabs = screen.getByRole("tablist", { name: "This PR" });
+  await expect(tabs.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+  await expect(tabs.getByRole("tab", { name: "APIs 1" })).toBeVisible();
+  const forReviewers = screen.locator('details[aria-label="For reviewers"] > summary');
+  await forReviewers.click();
 
   const rail = page.getByRole("complementary", { name: "codeloom" });
   await expect(rail.getByRole("link", { name: "This PR" })).toHaveAttribute("aria-current", "page");
 
-  // ---- the page opens on the PR summary, above the counts: Claude's checked review merged with the facts ----
-  const summary = screen.getByRole("region", { name: "What this PR does" });
-  await expect(summary).toContainText("Checked by Claude");
-  await expect(summary).toContainText("Creating a customer now requires an email instead of writing an audit log row.");
+  // ---- Claude's checked review: what it does under the title; code to check above the counts in For reviewers ----
+  await expect(screen.locator("header")).toContainText("Checked by Claude");
+  await expect(screen.locator("header")).toContainText("Creating a customer now requires an email instead of writing an audit log row.");
+  const summary = screen.getByRole("region", { name: "What it writes and code to check" });
   const codeToCheck = summary.getByRole("list", { name: "Code to check" });
   await expect(codeToCheck).toContainText("CustomerService.create");
   await expect(codeToCheck).toContainText("Claude: the audit log insert is gone");
@@ -158,6 +165,7 @@ test("a hosted PR snapshot: This PR screen, the diff, rail navigation, hash relo
 
   // ---- back on This PR, a journey row's own link opens its Journey screen (final review I5) ----
   await rail.getByRole("link", { name: "This PR" }).click();
+  await forReviewers.click();
   await screen.getByRole("link", { name: "Open journey Create a customer" }).click();
   await expect(page).toHaveURL(new RegExp(`#/journeys/${journeyId}$`));
   await expect(page.getByRole("heading", { level: 1, name: "Create a customer" })).toBeVisible();

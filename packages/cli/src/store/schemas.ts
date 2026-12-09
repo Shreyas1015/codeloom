@@ -152,14 +152,46 @@ export const DbAccessSchema = z.object({
   op: DbOpSchema,
   via: z.enum(["lucid", "prisma", "typeorm", "drizzle", "mongoose", "query-builder", "sql"]),
   at: LocSchema,
+  /** 0.7 §2b: the columns this access names with literal keys (`.insert({ a })`, `.where("b", …)`, `SELECT a, b
+   * FROM t`), in first-seen order. Absent = unknown (never guessed); older files lack it. */
+  columns: z.array(z.string()).optional(),
 });
 export type DbAccess = z.infer<typeof DbAccessSchema>;
+
+/** 0.7 §2a: one column of a table, as its definition writes it. */
+export const ColumnDefSchema = z.object({
+  name: z.string(),
+  /** As written: "string(40)", "bigint", "jsonb", "timestamptz", "enum(Open|Paid)". */
+  type: z.string().optional(),
+  nullable: z.boolean().optional(),
+  /** `GENERATED ALWAYS AS (…)` / a computed column. */
+  generated: z.boolean().optional(),
+  /** As written, clipped to 40 characters. */
+  default: z.string().optional(),
+  line: z.number().int().positive(),
+  /** Set only when the line is in another file than the table's own (a column a later migration added). */
+  file: z.string().optional(),
+});
+export type ColumnDef = z.infer<typeof ColumnDefSchema>;
+
+/** 0.7 §2a: the columns one `ALTER TABLE … ADD` / knex `alterTable` adds. */
+export const TableAlterSchema = z.object({
+  file: z.string(),
+  line: z.number().int().positive(),
+  columns: z.array(ColumnDefSchema),
+});
+export type TableAlter = z.infer<typeof TableAlterSchema>;
 
 export const TableDefSchema = z.object({
   name: z.string(),
   file: z.string(),
   line: z.number().int().positive(),
   source: z.enum(["migration", "prisma", "drizzle", "model"]),
+  /** 0.7 §2a: the table's columns after every later migration's adds, drops and renames. Absent = unknown
+   * (never guessed); [] = known to have none. Optional, so older files still read. */
+  columns: z.array(ColumnDefSchema).optional(),
+  /** 0.7 §2a: each `ALTER TABLE … ADD` / `alterTable` that adds columns to this table, in file order. */
+  alters: z.array(TableAlterSchema).optional(),
 });
 export type TableDef = z.infer<typeof TableDefSchema>;
 

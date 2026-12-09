@@ -1,7 +1,7 @@
 import { isAbsolute, relative, sep } from "node:path";
 import type { GraphNode } from "@codeloom/core";
 import { dataError } from "../errors.js";
-import { functionExtents, functionStartBySymbol, functionsAt, impactOfDiff, indexedCommit, type Range, overlaps } from "../mcp/tools/check.js";
+import { functionExtents, functionStartBySymbol, functionsAt, impactOfDiff, indexedCommit, type Range, overlaps, reachedWithoutGuess } from "../mcp/tools/check.js";
 import { listSpecs } from "../mcp/tools/specs.js";
 import { chainLookup, formatNodeRef, journeysForChains, loadMapState, parseNodeRef } from "../mcp/state.js";
 import { loadWorkspaceData, type RepoData, type WorkspaceData } from "../store/read.js";
@@ -10,8 +10,10 @@ import { compare } from "../util.js";
 import { type DiffHunk, diffHunks, isGitRepo, resolveCommit } from "../workspace/diff.js";
 import { git } from "../workspace/git.js";
 import { realPath } from "../workspace/registry.js";
+import { bareTable, buildApis, buildPrTables, buildSources, envReadsIn, migrationTables, validatorKeysIn } from "./apis.js";
+import { buildEntryJourneys, buildPrJourneys, type Mark, type PrJourneyInput } from "./journeys.js";
 import { downstream, fileKind, isRead, isWrite } from "./paths.js";
-import type { Review, ReviewEntry, ReviewFile, ReviewHunk, ReviewJourney, ReviewNodeChange, ReviewRisk, ReviewStop } from "./types.js";
+import type { PrDeployFacts, Review, ReviewEntry, ReviewFile, ReviewHunk, ReviewJourney, ReviewNodeChange, ReviewRisk, ReviewStop } from "./types.js";
 
 /** Lines of context to add around a raw (-U0) hunk, read straight from the before/after text. */
 const CONTEXT = 3;
@@ -662,7 +664,7 @@ function rootOnlyFiles(ws: WorkspaceData, base: string, head: string): string[] 
  * write.ts): only the 0.4 mode — the workspace root is the one git repo holding every repo — else exit 2
  * (hosted snapshots of a folder of repos are out of scope in 0.5). Throws a CodeloomError (exit 2, via
  * dataError) when no git history can be picked, or `baseRef`/HEAD cannot be resolved there. */
-export function buildReview(start: string, baseRef: string, opts: { repoId?: string; wholeWorkspaceOnly?: boolean } = {}): Review {
+export function buildReview(start: string, baseRef: string, opts: { repoId?: string; wholeWorkspaceOnly?: boolean; prBody?: string; prTitle?: string; prNumber?: number } = {}): Review {
   const state = loadMapState(start);
   const target = pickTarget(start, state.ws, opts.repoId, opts.wholeWorkspaceOnly);
   const where = target.dir;
@@ -672,7 +674,9 @@ export function buildReview(start: string, baseRef: string, opts: { repoId?: str
   if (head === undefined) throw dataError(`The repo at ${where} has no HEAD commit.`);
   const base = git(where, ["merge-base", "--end-of-options", baseCommit, head]).trim();
 
-  const impact = impactOfDiff(start, `${base}..${head}`, { lineSpaceAware: true, state, ...(target.repos ? { repos: target.repos } : {}) });
+  // exactOnly (0.7 spec §4): a changed stop reached only through a guessed hop does not touch its chain, so a
+  // name-only guess never puts an unrelated entry point in Where it matters, the diagram or the journeys.
+  const impact = impactOfDiff(start, `${base}..${head}`, { lineSpaceAware: true, exactOnly: true, state, ...(target.repos ? { repos: target.repos } : {}) });
   const touchedChainIds = new Set(impact.chains);
   const chainsById = new Map(state.chains.map((c) => [c.id, c]));
   const touchedChains = impact.chains.map((id) => chainsById.get(id)).filter((c): c is Chain => c !== undefined);
@@ -702,7 +706,12 @@ export function buildReview(start: string, baseRef: string, opts: { repoId?: str
   const riskFiles: RiskFile[] = [];
   /** Function node refs a touched chain stops at: its own stop, or a call made inside it (the call's nodeId). */
   const onChainRefs = new Set<string>();
-  for (const c of touchedChains) for (const s of c.stops) if (s.nodeId !== undefined) onChainRefs.add(formatNodeRef({ repo: s.repo, nodeId: s.nodeId }));
+  for (const c of touchedChains) {
+    const sure = reachedWithoutGuess(c.stops);
+    c.stops.forEach((s, i) => {
+      if (s.nodeId !== undefined && sure[i]) onChainRefs.add(formatNodeRef({ repo: s.repo, nodeId: s.nodeId }));
+    });
+  }
   let wholeFileBudget = MAX_WHOLE_FILE_FUNCTIONS;
   let wholeFileSkipped = 0;
 
@@ -796,10 +805,12 @@ export function buildReview(start: string, baseRef: string, opts: { repoId?: str
   const ownerOf = new Map<string, string>();
   for (const chain of touchedChains) {
     chainNames[chain.id] = chain.name;
-    chainStops[chain.id] = chain.stops.map((s) => {
+    const sure = reachedWithoutGuess(chain.stops);
+    chainStops[chain.id] = chain.stops.map((s, i) => {
       const ref = stopRef(s);
       const owner = s.kind === "call" && s.nodeId !== undefined ? formatNodeRef({ repo: s.repo, nodeId: s.nodeId }) : undefined;
-      const changed = nodeRefSet.has(ref) || (owner !== undefined && nodeRefSet.has(owner));
+      // A stop reached only through a guessed hop is never a changed stop of this chain (0.7 spec §4).
+      const changed = sure[i]! && (nodeRefSet.has(ref) || (owner !== undefined && nodeRefSet.has(owner)));
       const viaOwner = changed && owner !== undefined && !nodeRefSet.has(ref);
       if (viaOwner) ownerOf.set(ref, owner);
       return {
@@ -833,6 +844,51 @@ export function buildReview(start: string, baseRef: string, opts: { repoId?: str
 
   const { writes, readsOnly } = writesAndReads(touchedChains, chainStops, nodeRefSet);
 
+  // 0.7 §1: the journeys, as numbered stops. A function stop is marked by its changed node; a route, call, db or
+  // queue stop by its own line in the diff (only the diffed repos' files have one).
+  const nodeMarks = new Map(nodes.map((n) => [n.ref, n.before === null ? ("new" as const) : ("changed" as const)]));
+  const diffed = new Map(impact.repos.flatMap((ri) => {
+    const repo = state.ws.repos.find((r) => r.ref.id === ri.id);
+    return repo ? [[ri.id, { repo, files: new Set(ri.changedFiles) }] as const] : [];
+  }));
+  const lineMark = (repoId: string, file: string, line: number): Mark => {
+    const d = diffed.get(repoId);
+    if (!d || !d.files.has(file)) return null;
+    for (const h of hunksFor(cacheFor(repoId), d.repo.abs, base, head, file)) {
+      if (h.newLines > 0 && line >= h.newStart && line < h.newStart + h.newLines) return h.oldLines === 0 ? "new" : "changed";
+    }
+    return null;
+  };
+  const nameByChain = new Map<string, string>();
+  for (const j of [...journeys].sort((a, b) => compare(a.name, b.name))) for (const id of j.chains) if (!nameByChain.has(id)) nameByChain.set(id, j.name);
+  // A UI call's chain into the UI repo's own catch-all proxy route stands for the backend route(s) the same call
+  // is proxied to (0.5 acceptance fix §2): the journey walks those sibling chains instead.
+  const journeyChains = new Map<string, Chain>();
+  for (const c of touchedChains) {
+    const route = c.stops[0]?.kind === "call" ? c.stops.find((st) => st.kind === "route") : undefined;
+    const viaProxy = route !== undefined && isProxyOwnRoute(state.ws, route.repo, route.label ?? route.symbol);
+    const siblings = viaProxy
+      ? (chainsByEntry.get(c.entry) ?? []).filter((sib) => {
+          const r = sib.stops.find((st) => st.kind === "route");
+          return sib.id !== c.id && r !== undefined && !isProxyOwnRoute(state.ws, r.repo, r.label ?? r.symbol);
+        })
+      : [];
+    for (const x of siblings.length > 0 ? siblings : [c]) journeyChains.set(x.id, x);
+  }
+  const journeyInput: PrJourneyInput = {
+    chains: [...journeyChains.values()],
+    entryOf: (c) => entryOf(c, state.ws, chainsByEntry)[0],
+    nameOf: (id) => nameByChain.get(id),
+    nodeMark: (ref) => nodeMarks.get(ref),
+    lineMark,
+    stopRef,
+  };
+  const entryJourneys = buildEntryJourneys(journeyInput);
+  const pr = buildPrJourneys(journeyInput, entryJourneys);
+
+  // 0.7 story §2c: the APIs, tables, deploy steps and sources.
+  const story = storyFacts({ state, target, base, head, risks, files, entryJourneys, cacheFor, known, prBody: opts.prBody, prTitle: opts.prTitle, prNumber: opts.prNumber });
+
   return {
     version: 1,
     base,
@@ -853,5 +909,184 @@ export function buildReview(start: string, baseRef: string, opts: { repoId?: str
     writes,
     readsOnly,
     risks,
+    prJourneys: pr.journeys,
+    prJourneysMore: pr.more,
+    ...story,
   };
+}
+
+// ---- 0.7 story §2c: per-API facts ------------------------------------------------------------------------------
+
+/** Lines of a function's code read for its request fields and error codes. */
+const MAX_BODY_LINES = 400;
+
+interface StoryInput {
+  state: ReturnType<typeof loadMapState>;
+  target: DiffTarget;
+  base: string;
+  head: string;
+  risks: ReviewRisk[];
+  files: ReviewFile[];
+  entryJourneys: ReturnType<typeof buildEntryJourneys>;
+  cacheFor: (repoId: string) => RepoCache;
+  known: Map<string, boolean>;
+  prBody: string | undefined;
+  prTitle: string | undefined;
+  prNumber: number | undefined;
+}
+
+/** The commit a repo's code is read at: the head for a diffed repo, else what it has checked out. */
+function storyFacts(input: StoryInput): Pick<Review, "apis" | "apisMore" | "prTables" | "deploy" | "sources" | "prTitle" | "prNumber"> {
+  const { state, target, base, head } = input;
+  const diffedIds = new Set(target.repos ?? state.ws.repos.map((r) => r.ref.id));
+  const repoOf = (id: string): RepoData | undefined => state.ws.repos.find((r) => r.ref.id === id);
+  const commitOf = (id: string): string => (diffedIds.has(id) ? head : "HEAD");
+  const display = (repo: string, file: string): string => `${repo}/${file}`;
+
+  // The DbAccess at a place, for the columns it names (0.7 §2b; absent until the indexer records them).
+  const access = new Map<string, Array<{ table?: string; columns?: string[] }>>();
+  for (const r of state.ws.repos) {
+    for (const a of r.endpoints.dbAccess) {
+      const k = `${r.ref.id}\0${a.at.file}\0${a.at.line}`;
+      access.set(k, [...(access.get(k) ?? []), { ...(a.table !== undefined ? { table: a.table } : {}), ...(a.columns !== undefined ? { columns: a.columns } : {}) }]);
+    }
+  }
+  const columnsAt = (repo: string, file: string, line: number, table: string): string[] | undefined => {
+    const list = (access.get(`${repo}\0${file}\0${line}`) ?? []).filter((a) => a.table === undefined || bareTable(a.table) === bareTable(table));
+    const cols = list.flatMap((a) => a.columns ?? []);
+    return list.some((a) => a.columns !== undefined) ? [...new Set(cols)] : undefined;
+  };
+  const bodyAt = (repoId: string, file: string, line: number): string | undefined => {
+    const repo = repoOf(repoId);
+    if (!repo) return undefined;
+    const commit = commitOf(repoId);
+    const cache = input.cacheFor(repoId);
+    const text = readAt(cache, repo.abs, commit, file);
+    if (text === undefined) return undefined;
+    const extents = extentsAt(cache, repo.abs, commit, file);
+    let span: [number, number] | undefined = extents.has(line) ? [line, extents.get(line)!] : undefined;
+    if (span === undefined) {
+      for (const [s, e] of extents) if (s <= line && e >= line && (span === undefined || e - s < span[1] - span[0])) span = [s, e];
+    }
+    if (span === undefined) return undefined;
+    return sliceLines(splitLines(text), span[0], Math.min(span[1], span[0] + MAX_BODY_LINES - 1));
+  };
+  const validators = new Map<string, string[]>();
+  const validatorKeys = (repoId: string, body: string): string[] => {
+    const repo = repoOf(repoId);
+    if (!repo) return [];
+    const out: string[] = [];
+    for (const m of body.matchAll(/\b(?:validateUsing|validate)\(\s*([A-Za-z_$][\w$]*)/g)) {
+      const name = m[1]!;
+      const key = `${repoId}\0${name}`;
+      if (!validators.has(key)) validators.set(key, findValidator(repo.abs, commitOf(repoId), name));
+      out.push(...validators.get(key)!);
+    }
+    return out;
+  };
+  const { apis, more } = buildApis({ entries: input.entryJourneys, columnsAt, bodyAt, validatorKeys });
+
+  // Deploy: new migration files (in file order) with the tables each creates or alters; new env reads.
+  const newFiles = new Set<string>();
+  const changedFiles = new Set<string>();
+  const migrations: Array<{ repo: string; file: string; created: string[]; altered: string[]; views: string[] }> = [];
+  for (const f of input.files) {
+    const repo = repoOf(f.repo);
+    if (!repo) continue;
+    const cache = input.cacheFor(f.repo);
+    const isNew = readAt(cache, repo.abs, base, f.file) === undefined;
+    const atHead = readAt(cache, repo.abs, head, f.file);
+    if (atHead === undefined) continue;
+    (isNew ? newFiles : changedFiles).add(`${f.repo}\0${f.file}`);
+    const kind = fileKind(f.file);
+    if (isNew && riskKindOf(f.file) === "migration" && kind !== "tests" && kind !== "docs") {
+      const fromText = migrationTables(atHead);
+      const defs = repo.endpoints.tables.filter((t) => t.file === f.file);
+      const created = [...new Set([...fromText.created, ...defs.map((d) => bareTable(d.name))])].sort(compare);
+      const altered = [...new Set([...fromText.altered, ...repo.endpoints.tables.flatMap((t) => ((t.alters ?? []).some((a) => a.file === f.file) ? [bareTable(t.name)] : []))])]
+        .filter((t) => !created.includes(t))
+        .sort(compare);
+      migrations.push({ repo: f.repo, file: f.file, created, altered, views: fromText.views });
+    }
+  }
+  migrations.sort((a, b) => compare(a.repo, b.repo) || compare(a.file, b.file));
+  const deploy: PrDeployFacts = {
+    migrations: migrations.map((m) => ({ file: display(m.repo, m.file), tables: [...new Set([...m.created, ...m.altered, ...m.views])] })),
+    env: newEnvReads(input),
+  };
+
+  const defs = state.ws.repos.flatMap((r) => r.endpoints.tables.map((t) => ({ ...t, repo: r.ref.id })));
+  const prTables = buildPrTables({ apis, defs, newFiles, changedFiles, migrations });
+
+  // Sources: the changed Markdown files' why-sections, every commit message, the PR description.
+  const docs: Array<{ path: string; text: string }> = [];
+  for (const f of input.files) {
+    if (!/\.(?:md|mdx|markdown)$/i.test(f.file)) continue;
+    const repo = repoOf(f.repo);
+    const text = repo ? readAt(input.cacheFor(f.repo), repo.abs, head, f.file) : undefined;
+    if (text !== undefined) docs.push({ path: target.repoId === "" ? display(f.repo, f.file) : f.file, text });
+  }
+  const commits = commitMessages(target.dir, base, head);
+  const sources = buildSources({ docs, commits, ...(input.prBody !== undefined ? { body: input.prBody } : {}) });
+  const prTitle = (input.prTitle?.trim() || commits[0]?.message.split("\n")[0]?.trim() || "").slice(0, 200);
+
+  return { apis, apisMore: more, prTables, deploy, sources, ...(prTitle !== "" ? { prTitle } : {}), ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}) };
+}
+
+/** The top-level keys of the validator `name` (`const name = vine.compile(vine.object({ … }))`), found with git grep
+ * at `commit`; [] when it cannot be found or read. */
+function findValidator(dir: string, commit: string, name: string): string[] {
+  let hits: string;
+  try {
+    hits = git(dir, ["grep", "-n", "-E", `(const|let|var)[[:space:]]+${name}[[:space:]]*=`, commit, "--"]);
+  } catch {
+    return [];
+  }
+  const first = hits.split("\n").find(Boolean);
+  const m = first ? /^[^:]+:(.+?):(\d+):/.exec(first) : null;
+  if (!m) return [];
+  try {
+    const text = git(dir, ["show", "--end-of-options", `${commit}:./${m[1]}`], { maxBuffer: 64 * 1024 * 1024 });
+    return validatorKeysIn(splitLines(text).slice(Number(m[2]) - 1, Number(m[2]) + 120).join("\n"));
+  } catch {
+    return [];
+  }
+}
+
+/** Every env var a code file (never a test or doc) starts reading in this PR that no file read at base, with its
+ * literal default and the head line it is read at; first read wins. */
+function newEnvReads(input: StoryInput): PrDeployFacts["env"] {
+  const out: PrDeployFacts["env"] = [];
+  const seen = new Set<string>();
+  for (const f of input.files) {
+    const k = fileKind(f.file);
+    if (k === "tests" || k === "docs" || !CODE_FILE.test(f.file)) continue;
+    const repo = input.state.ws.repos.find((r) => r.ref.id === f.repo);
+    if (!repo) continue;
+    const hunks = hunksFor(input.cacheFor(f.repo), repo.abs, input.base, input.head, f.file);
+    const gone = envNames(hunks.flatMap((h) => h.removed));
+    for (const h of hunks) {
+      h.added.forEach((line, i) => {
+        for (const r of envReadsIn(line)) {
+          if (seen.has(r.name) || gone.has(r.name) || knownAt(input.known, repo.abs, input.base, r.name)) continue;
+          seen.add(r.name);
+          out.push({ name: r.name, ...(r.default !== undefined ? { default: r.default } : {}), file: `${f.repo}/${f.file}`, line: h.newStart + i });
+        }
+      });
+    }
+  }
+  return out.sort((a, b) => compare(a.name, b.name));
+}
+
+/** Each commit of base..head (oldest first): its full sha and message. */
+function commitMessages(dir: string, base: string, head: string): Array<{ sha: string; message: string }> {
+  const raw = git(dir, ["log", "--reverse", "--no-color", "--format=%H%x00%B%x01", `${base}..${head}`], { maxBuffer: 64 * 1024 * 1024 });
+  return raw
+    .split("\x01")
+    .map((chunk) => chunk.replace(/^\n+/, ""))
+    .filter((chunk) => chunk.includes("\0"))
+    .map((chunk) => {
+      const at = chunk.indexOf("\0");
+      return { sha: chunk.slice(0, at), message: chunk.slice(at + 1).trim() };
+    });
 }

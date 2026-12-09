@@ -379,8 +379,8 @@ describe("linkUi", () => {
   it("carries the worst walk-hop confidence onto the page reach", () => {
     const files = {
       "app/orders/page.tsx": [
-        "export default function OrdersPage({ svc }: any) {",
-        "  svc.loadAllOrders();",
+        "export default function OrdersPage({ orderService }: any) {",
+        "  orderService.loadAllOrders();",
         "  return null;",
         "}",
         "",

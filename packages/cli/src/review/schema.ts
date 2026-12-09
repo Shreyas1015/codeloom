@@ -75,6 +75,73 @@ const riskSchema = z.object({
   detail: z.string().optional(),
 });
 
+/** 0.7 §1: a PR journey's stop (types.ts PrJourneyStop). */
+const prJourneyStopSchema = z.object({
+  id: z.string(),
+  repo: z.string(),
+  file: z.string(),
+  line: count,
+  fn: z.string(),
+  kind: z.string(),
+  note: z.string(),
+  mark: z.enum(["new", "changed"]).nullable(),
+  guess: z.boolean(),
+  ref: z.string(),
+  folded: z.literal(true).optional(),
+  skipped: count.optional(),
+});
+
+const prJourneySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  isNew: z.boolean(),
+  repoSpan: z.array(z.string()),
+  stops: z.array(prJourneyStopSchema).max(15),
+});
+
+/** 0.7 story §2c (types.ts PrApi, PrTableFacts, PrDeployFacts, PrSource): capped so an artifact's review.json cannot
+ * flood the page. */
+const str = z.string().max(4000);
+const apiStopSchema = prJourneyStopSchema.extend({ kind: z.string() });
+const apiSchema = z.object({
+  id: z.string().max(300),
+  kind: z.enum(["route", "consumer", "page"]),
+  method: z.string().max(20).optional(),
+  path: str.optional(),
+  queue: str.optional(),
+  repo: str,
+  file: str,
+  line: count,
+  handler: str,
+  isNew: z.boolean(),
+  stops: z.array(apiStopSchema).max(16),
+  tables: z.array(z.object({ table: str, ops: z.array(z.string().max(20)).max(10), columns: z.array(str).max(500), stop: str })).max(200),
+  requestFields: z.array(str).max(500),
+  errorCodes: z.array(str).max(500),
+});
+const columnSchema = z.object({
+  name: str,
+  type: str.optional(),
+  nullable: z.boolean().optional(),
+  generated: z.boolean().optional(),
+  default: str.optional(),
+  line: count,
+});
+const prTableSchema = z.object({
+  name: str,
+  isNew: z.boolean(),
+  altered: z.boolean(),
+  file: str.optional(),
+  line: count.optional(),
+  columns: z.array(columnSchema).max(1000).nullable(),
+  usedBy: z.array(str).max(200),
+});
+const deploySchema = z.object({
+  migrations: z.array(z.object({ file: str, tables: z.array(str).max(200) })).max(500),
+  env: z.array(z.object({ name: str, default: str.optional(), file: str, line: count })).max(500),
+});
+const sourceSchema = z.object({ id: str, label: str, text: z.string().max(8000) });
+
 /** Matches review/types.ts's `Review`: every 0.4 field required as there, the 0.5 fields (repoId, entries,
  * writes, readsOnly, risks — required in the type) optional here, so a review.json written by 0.4 still
  * validates (the hosted block renders the 0.4 layout, which needs none of them). `z.record` here always
@@ -101,6 +168,15 @@ export const reviewSchema = z
     writes: z.array(z.string()).optional(),
     readsOnly: z.array(z.string()).optional(),
     risks: z.array(riskSchema).optional(),
+    prJourneys: z.array(prJourneySchema).max(8).optional(),
+    prJourneysMore: count.optional(),
+    apis: z.array(apiSchema).max(40).optional(),
+    apisMore: count.optional(),
+    prTables: z.array(prTableSchema).max(500).optional(),
+    deploy: deploySchema.optional(),
+    sources: z.array(sourceSchema).max(100).optional(),
+    prTitle: z.string().max(300).optional(),
+    prNumber: z.number().int().positive().optional(),
   })
   // Security review I1'a: every `chains` id must be a genuine OWN key of chainStops. Without this, a
   // chain id that collides with an inherited Object.prototype property name (e.g. "constructor",

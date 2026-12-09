@@ -2,8 +2,10 @@ import { z } from "zod";
 import { compare } from "../util.js";
 import { codeToCheckOrder, isWrite } from "./paths.js";
 import { reviewFacts } from "./packet.js";
-import { CONTROL, PR_REVIEW_LIMITS, type SavedPrReview, text } from "./saved.js";
-import type { Review, ReviewEntry, ReviewNodeChange, ReviewRisk } from "./types.js";
+import { CONTROL, PR_REVIEW_LIMITS, type SavedPrReview, stopNoteText, text } from "./saved.js";
+import { bareTable } from "./apis.js";
+import type { Story } from "./story-check.js";
+import type { PrApi, PrJourney, PrJourneyStop, Review, ReviewEntry, ReviewNodeChange, ReviewRisk } from "./types.js";
 
 // The PR summary (0.5 `codeloom pr`): codeloom's detected facts merged with Claude's saved review, as data. This is
 // the one place that merge happens — renderReviewDraft (markdown.ts) prints it as the PR block, and a snapshot
@@ -58,6 +60,84 @@ export interface SummaryCode {
   notes: string[];
 }
 
+/** A journey stop on the PR page: codeloom's facts, plus Claude's note when it wrote one. */
+export interface SummaryJourneyStop extends PrJourneyStop {
+  claudeNote?: string;
+}
+
+/** A journey on the PR page (0.7 §1–§2): codeloom's journey, plus the plain name Claude gave it. */
+export interface SummaryJourney extends Omit<PrJourney, "stops"> {
+  claudeName?: string;
+  stops: SummaryJourneyStop[];
+}
+
+/** 0.7 story §4: one code place a step of an API page links to. */
+export interface StoryRef {
+  repo: string;
+  file: string;
+  line: number;
+  fn: string;
+  /** The stop's ref (opens its diff when it changed). */
+  ref: string;
+}
+
+export interface StoryApi {
+  id: string;
+  kind: string;
+  method?: string;
+  path?: string;
+  queue?: string;
+  isNew: boolean;
+  /** Claude's title, else "METHOD /path" (or the queue, the page's path). */
+  title: string;
+  who?: string;
+  /** A changed (not new) API: what this PR changes in it, in Claude's words. */
+  changed?: string;
+  example?: { request: string; note?: string };
+  /** n: the step's number; null for the folded shared checks (middleware stops). `mark` (a changed API only, facts):
+   * the step cites a stop this PR changed ("changed") or added ("new"). */
+  steps: Array<{ n: number | null; text: string; data?: string; refs: StoryRef[]; mark?: "new" | "changed" }>;
+  /** `described`: Claude wrote this table's fields for this API; the others are the facts the API touches. */
+  db: Array<{ table: string; op: string; fields: Array<{ name: string; type?: string; example?: string; meaning?: string; checked: boolean }>; described?: true }>;
+  reply?: { example?: string; text?: string };
+  /** Claude's meanings; without Claude, the codes found in the code with an empty meaning. */
+  errors: Array<{ code: string; meaning: string }>;
+}
+
+export interface StoryTable {
+  name: string;
+  isNew: boolean;
+  /** An existing table the PR adds columns to. */
+  altered?: true;
+  about?: string;
+  file?: string;
+  line?: number;
+  usedBy: string[];
+  /** null: unknown. */
+  columns: Array<{ name: string; type?: string; generated?: boolean; meaning?: string }> | null;
+}
+
+/** 0.7 story §4: the facts of §2c merged with Claude's words of §3 (when saved for this head), as the page renders them. */
+export interface SummaryStory {
+  /** Claude's story was saved for this head. */
+  checked: boolean;
+  /** The PR's title (its description's title on GitHub, else the branch's first commit subject). */
+  title?: string;
+  /** The PR's number, when known (GitHub). */
+  number?: number;
+  problem?: { text: string[]; from: Array<{ id: string; label: string }> };
+  does?: string[];
+  journey?: Array<{ who: string; what: string; happens: string; before?: string; apis: string[]; auto?: boolean }>;
+  groups: Array<{ name: string; note?: string; apis: string[] }>;
+  apis: StoryApi[];
+  tables: StoryTable[];
+  deploy: { migrations: string[]; env: Array<{ name: string; default?: string; file: string; line: number }> };
+  unitTip?: string;
+  /** Existing APIs whose only changed stops are functions shared by 3 or more APIs (`via`, their names): one
+   * change seen many times. The PR block lists each as one line; the page folds them, last. */
+  throughShared?: Array<{ via: string[]; apis: string[] }>;
+}
+
 export interface PrSummary {
   version: 1;
   status: "checked" | "draft";
@@ -69,6 +149,9 @@ export interface PrSummary {
   /** Checked only: Claude's 1–2 sentences. */
   whatItDoes?: string;
   whereItMatters: SummaryWhere[];
+  /** 0.7 §1: the journeys this PR touches, new first (at most 8; `more.journeys` counts the rest). Absent when the
+   * review.json predates 0.7 — then Where it matters is shown instead. */
+  journeys?: SummaryJourney[];
   writes: SummaryWrite[];
   /** 0.6: detected writes that happen only in other repos further along the chains (another service the changed
    * code calls), by repo — left out of `writes`, which keeps the PR's own repo. Absent when there are none. */
@@ -79,9 +162,12 @@ export interface PrSummary {
   /** Detected (changed) functions first — the ones Claude noted first, in its order — then the ones Claude added. */
   codeToCheck: SummaryCode[];
   notes?: string[];
+  /** 0.7 §4: the PR's story (absent when the review.json predates it). */
+  story?: SummaryStory;
   /** How many were left out of each list by SUMMARY_LIMITS ("+N more"); the `added` ones count Claude's additions,
-   * capped on their own so no number of them can push a detected item out of sight. */
-  more: { whereItMatters: number; writes: number; readsOnly: number; beforeDeploying: number; beforeDeployingAdded: number; codeToCheck: number; codeToCheckAdded: number };
+   * capped on their own so no number of them can push a detected item out of sight. `apis`: entry points beyond the
+   * story's cap of 40. */
+  more: { whereItMatters: number; journeys?: number; apis?: number; writes: number; readsOnly: number; beforeDeploying: number; beforeDeployingAdded: number; codeToCheck: number; codeToCheckAdded: number };
 }
 
 /** A finite, non-negative whole number (never a raw field of an unvalidated Review). */
@@ -197,6 +283,196 @@ function code(review: Review, c: SavedPrReview | undefined): { detected: Summary
   return { detected, added };
 }
 
+/** The review's journeys, with Claude's names and stop notes (checked only) beside codeloom's. */
+function journeysOf(review: Review, c: SavedPrReview | undefined): SummaryJourney[] | undefined {
+  if (!Array.isArray(review.prJourneys)) return undefined;
+  const names = c?.journeyNames ?? {};
+  const notes = c?.stopNotes ?? {};
+  return review.prJourneys.map((j) => ({
+    ...j,
+    ...(Object.hasOwn(names, j.id) ? { claudeName: String(names[j.id]) } : {}),
+    stops: j.stops.map((st) => (Object.hasOwn(notes, st.id) ? { ...st, claudeNote: String(notes[st.id]) } : { ...st })),
+  }));
+}
+
+// ---- 0.7 §4: the story -------------------------------------------------------------------------------------------
+
+/** Money columns written in their smallest unit. */
+const UNIT_SUFFIX = /_(cents|paise|c|p)$/;
+
+const refOf = (s: PrJourneyStop): StoryRef => ({ repo: String(s.repo), file: String(s.file), line: safeCount(s.line), fn: String(s.fn), ref: String(s.ref) });
+
+/** An API's title without Claude: its method and path, queue or page path. */
+export function apiFactTitle(a: Pick<PrApi, "kind" | "method" | "path" | "queue">): string {
+  if (a.kind === "route") return `${a.method ?? ""} ${a.path ?? ""}`.trim();
+  return String(a.queue ?? a.path ?? "");
+}
+
+/** The folded step of the shared checks (middleware stops the steps do not cite), or none. */
+function sharedChecks(stops: PrJourneyStop[], cited: ReadonlySet<string>): StoryApi["steps"] {
+  const mw = stops.filter((st) => st.kind === "middleware" && !cited.has(st.id));
+  if (mw.length === 0) return [];
+  return [{ n: null, text: `Shared checks: ${[...new Set(mw.map((m) => String(m.fn)))].join(", ")}`, refs: mw.map(refOf) }];
+}
+
+function storyApi(a: PrApi, page: NonNullable<Story["apis"]>[string] | undefined, columnsOf: (t: string) => Map<string, { type?: string }> | null): StoryApi {
+  const byId = new Map(a.stops.map((st) => [st.id, st]));
+  // A changed API: each step that runs changed or new code is marked (a new API is new throughout).
+  const markOf = (stops: PrJourneyStop[]): { mark?: "new" | "changed" } => {
+    if (a.isNew) return {};
+    if (stops.some((st) => st.mark === "changed")) return { mark: "changed" };
+    if (stops.some((st) => st.mark === "new")) return { mark: "new" };
+    return {};
+  };
+  let steps: StoryApi["steps"];
+  if (page) {
+    const cited = new Set(page.steps.flatMap((st) => st.stops));
+    let n = 0;
+    steps = [
+      ...sharedChecks(a.stops, cited),
+      ...page.steps.map((st) => {
+        const cited = st.stops.map((id) => byId.get(id)).filter((x): x is PrJourneyStop => x !== undefined);
+        return { n: ++n, text: st.text, ...(st.data !== undefined ? { data: st.data } : {}), refs: cited.map(refOf), ...markOf(cited) };
+      }),
+    ];
+  } else {
+    let n = 0;
+    steps = [...sharedChecks(a.stops, new Set()), ...a.stops.filter((st) => st.kind !== "middleware").map((st) => ({ n: ++n, text: String(st.note), refs: [refOf(st)], ...markOf([st]) }))];
+  }
+  const field = (table: string, name: string) => {
+    const cols = columnsOf(table);
+    const type = cols?.get(name)?.type;
+    return { name, ...(type !== undefined ? { type } : {}), checked: cols !== null && cols.has(name) };
+  };
+  const described = new Set((page?.db ?? []).map((d) => bareTable(d.table)));
+  const db: StoryApi["db"] = [
+    ...(page?.db ?? []).map((d) => ({ table: d.table, op: d.op, fields: d.fields.map((f) => ({ ...field(d.table, f.name), example: f.example, meaning: f.meaning })), described: true as const })),
+    ...a.tables.filter((t) => !described.has(bareTable(t.table))).map((t) => ({ table: t.table, op: t.ops.join(", "), fields: t.columns.map((c) => field(t.table, c)) })),
+  ];
+  return {
+    id: a.id,
+    kind: a.kind,
+    ...(a.method !== undefined ? { method: a.method } : {}),
+    ...(a.path !== undefined ? { path: a.path } : {}),
+    ...(a.queue !== undefined ? { queue: a.queue } : {}),
+    isNew: a.isNew,
+    title: page?.title ?? apiFactTitle(a),
+    ...(page?.who !== undefined ? { who: page.who } : {}),
+    ...(!a.isNew && page?.changed !== undefined ? { changed: page.changed } : {}),
+    ...(page?.example !== undefined ? { example: page.example } : {}),
+    steps,
+    db,
+    ...(page?.reply !== undefined ? { reply: page.reply } : {}),
+    errors: page?.errors ?? a.errorCodes.map((code) => ({ code, meaning: "" })),
+  };
+}
+
+/** The APIs a change reaches through a shared function: 3 or more APIs pass through it. */
+/** The page already labels this line "Before this PR:" — drop the label if Claude wrote it too. */
+export const stripBeforeLabel = (t: string): string => t.replace(/^\s*before (?:this|the) pr\s*[:\-—–]\s*/i, "").trim();
+
+const SHARED_BY = 3;
+
+/** The existing (not new) APIs whose every changed or new stop is a function at least SHARED_BY APIs pass through,
+ * grouped by those functions (biggest group first). */
+export function throughSharedOf(apis: readonly PrApi[]): NonNullable<SummaryStory["throughShared"]> {
+  const users = new Map<string, Set<string>>();
+  for (const a of apis) for (const st of a.stops) if (st.mark !== null) users.set(String(st.ref), (users.get(String(st.ref)) ?? new Set()).add(a.id));
+  const groups = new Map<string, { via: string[]; apis: string[] }>();
+  for (const a of apis) {
+    if (a.isNew) continue;
+    const changed = a.stops.filter((st) => st.mark !== null);
+    if (changed.length === 0 || !changed.every((st) => (users.get(String(st.ref))?.size ?? 0) >= SHARED_BY)) continue;
+    const via = [...new Set(changed.map((st) => String(st.fn)))].sort(compare);
+    const key = via.join("\u0000");
+    const g = groups.get(key) ?? { via, apis: [] };
+    g.apis.push(a.id);
+    groups.set(key, g);
+  }
+  return [...groups.values()].sort((x, y) => y.apis.length - x.apis.length || compare(x.via.join(), y.via.join()));
+}
+
+/** 0.7 §4: the story of `review`: its facts (§2c), with Claude's words (§3) when `c` saved a story for this head. */
+export function buildStory(review: Review, c: SavedPrReview | undefined): SummaryStory | undefined {
+  if (!Array.isArray(review.apis)) return undefined;
+  const st = c?.story;
+  const tables = review.prTables ?? [];
+  const colMaps = new Map(tables.map((t) => [bareTable(t.name), t.columns === null ? null : new Map(t.columns.map((col) => [col.name, col]))]));
+  const columnsOf = (t: string) => colMaps.get(bareTable(t)) ?? null;
+  const shared = throughSharedOf(review.apis);
+  const apis = review.apis.map((a) => storyApi(a, st?.apis !== undefined && Object.hasOwn(st.apis, a.id) ? st.apis[a.id] : undefined, columnsOf));
+  // Without Claude's groups: by handler file, in API order.
+  let groups: SummaryStory["groups"];
+  if (st?.groups !== undefined) groups = st.groups.map((g) => ({ name: g.name, ...(g.note !== undefined ? { note: g.note } : {}), apis: g.apis }));
+  else {
+    // the APIs changed only through a shared function: a group of their own each, last
+    const quiet = new Set(shared.flatMap((g) => g.apis));
+    const byFile = new Map<string, string[]>();
+    for (const a of review.apis) if (!quiet.has(a.id)) byFile.set(String(a.file), [...(byFile.get(String(a.file)) ?? []), a.id]);
+    groups = [...byFile.entries()].map(([name, ids]) => ({ name, apis: ids }));
+    groups.push(...shared.map((g) => ({ name: `Changed only through ${g.via.join(", ")}`, apis: g.apis })));
+  }
+  const labels = new Map((review.sources ?? []).map((x) => [x.id, x.label]));
+  const meanings = st?.tables ?? {};
+  const unit = new Set<string>();
+  for (const t of tables) for (const col of t.columns ?? []) {
+    const m = UNIT_SUFFIX.exec(col.name);
+    if (m) unit.add(`_${m[1]}`);
+  }
+  const deploy = review.deploy ?? { migrations: [], env: [] };
+  return {
+    checked: st !== undefined,
+    ...(typeof review.prTitle === "string" && review.prTitle !== "" ? { title: review.prTitle } : {}),
+    ...(typeof review.prNumber === "number" ? { number: review.prNumber } : {}),
+    ...(st?.problem !== undefined ? { problem: { text: st.problem.text, from: st.problem.from.map((id) => ({ id, label: labels.get(id) ?? id })) } } : {}),
+    ...(st?.does !== undefined ? { does: st.does } : {}),
+    ...(st?.journey !== undefined
+      ? {
+          journey: st.journey.map((j) => ({
+            who: j.who, what: j.what, happens: j.happens,
+            ...(j.before !== undefined && stripBeforeLabel(j.before) !== "" ? { before: stripBeforeLabel(j.before) } : {}),
+            apis: j.apis,
+            ...(j.auto !== undefined ? { auto: j.auto } : {}),
+          })),
+        }
+      : {}),
+    groups,
+    apis,
+    tables: tables.map((t) => {
+      const mine = Object.hasOwn(meanings, t.name) ? meanings[t.name] : undefined;
+      const fieldMeaning = (n: string): string | undefined => (mine !== undefined && Object.hasOwn(mine.fields, n) ? mine.fields[n] : undefined);
+      return {
+        name: t.name,
+        isNew: t.isNew,
+        ...(t.altered === true && !t.isNew ? { altered: true as const } : {}),
+        ...(mine !== undefined ? { about: mine.about } : {}),
+        ...(t.file !== undefined ? { file: t.file } : {}),
+        ...(t.line !== undefined ? { line: t.line } : {}),
+        usedBy: t.usedBy,
+        columns:
+          t.columns === null
+            ? null
+            : t.columns.map((col) => ({
+                name: col.name,
+                ...(col.type !== undefined ? { type: col.type } : {}),
+                ...(col.generated === true ? { generated: true } : {}),
+                ...(fieldMeaning(col.name) !== undefined ? { meaning: fieldMeaning(col.name)! } : {}),
+              })),
+      };
+    }),
+    deploy: { migrations: deploy.migrations.map((m) => m.file), env: deploy.env },
+    ...(shared.length > 0 ? { throughShared: shared } : {}),
+    ...(unit.size > 0 ? { unitTip: `Money columns ending in ${[...unit].sort(compare).join(", ")} hold amounts in the smallest unit (cents or paise): 129900 means 1,299.00.` } : {}),
+  };
+}
+
+/** The checked summary's What it does: Claude's, else its story's bullets (clipped to the limit). */
+function whatItDoesOf(c: SavedPrReview): string {
+  if (typeof c.whatItDoes === "string") return c.whatItDoes;
+  const text = (c.story?.does ?? c.story?.problem?.text ?? ["Claude wrote the story of this PR."]).join(" ");
+  return text.length > PR_REVIEW_LIMITS.whatItDoes ? `${text.slice(0, PR_REVIEW_LIMITS.whatItDoes - 1)}…` : text;
+}
+
 /** The PR summary for `review`: the draft (detected facts only), or — when `checked` is Claude's saved review of
  * this very diff (same head, base and repo; anything else is ignored) — the checked summary: Claude's What it does
  * and Where it matters, its notes beside the detected writes, risks and changed functions, its additions after
@@ -216,22 +492,28 @@ export function buildPrSummary(review: Review, checked?: SavedPrReview | null): 
   const k = code(review, c);
   const kd = cap(k.detected, SUMMARY_LIMITS.codeToCheck);
   const ka = cap(k.added, SUMMARY_LIMITS.codeToCheck);
+  const journeys = journeysOf(review, c);
+  const story = buildStory(review, c);
   return {
     version: 1,
     status: c ? "checked" : "draft",
     head: review.head,
     base: review.base,
     repoId: review.repoId ?? "",
-    ...(c ? { checkedAt: c.savedAt, whatItDoes: String(c.whatItDoes) } : {}),
+    ...(c ? { checkedAt: c.savedAt, whatItDoes: whatItDoesOf(c) } : {}),
     whereItMatters: where.shown,
+    ...(journeys !== undefined ? { journeys } : {}),
     writes: wr.shown,
     ...(w.further.length > 0 ? { furtherAlong: w.further } : {}),
     readsOnly: reads.shown,
     beforeDeploying: [...rd.shown, ...ra.shown],
     codeToCheck: [...kd.shown, ...ka.shown],
     ...(c?.notes && c.notes.length > 0 ? { notes: c.notes.slice(0, SUMMARY_LIMITS.notes).map(String) } : {}),
+    ...(story !== undefined ? { story } : {}),
     more: {
       whereItMatters: where.more,
+      ...(journeys !== undefined ? { journeys: safeCount(review.prJourneysMore) } : {}),
+      ...(story !== undefined ? { apis: safeCount(review.apisMore) } : {}),
       writes: wr.more,
       readsOnly: reads.more,
       beforeDeploying: rd.more,
@@ -253,6 +535,100 @@ const count = z.number().int().nonnegative();
 /** Claude's notes beside one item: at most one per save_pr_review entry naming it. */
 const itemNotes = z.array(text(L.line)).max(L.writes);
 const HEAD = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const journeyStop = z
+  .object({
+    id: name,
+    repo: name,
+    file: name,
+    line: count,
+    fn: name,
+    kind: name,
+    note: z.string().max(2000),
+    mark: z.enum(["new", "changed"]).nullable(),
+    guess: z.boolean(),
+    ref: name,
+    folded: z.literal(true).optional(),
+    skipped: count.optional(),
+    claudeNote: stopNoteText.optional(),
+  })
+  .strict();
+const journey = z
+  .object({
+    id: name,
+    name,
+    isNew: z.boolean(),
+    repoSpan: z.array(name).max(50),
+    stops: z.array(journeyStop).max(15),
+    claudeName: text(L.journeyName).optional(),
+  })
+  .strict();
+
+/** Text Claude wrote for the story (§3 caps; one line), or a fact. */
+const storyLine = (max: number) => z.string().max(max).refine((v) => !CONTROL.test(v));
+/** A request or reply example: newlines and tabs allowed. */
+const storyBlock = (max: number) => z.string().max(max).refine((v) => !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(v));
+const storyRef = z.object({ repo: name, file: name, line: count, fn: name, ref: name }).strict();
+const storyApiSchema = z
+  .object({
+    id: name,
+    kind: z.enum(["route", "consumer", "page"]),
+    method: name.optional(),
+    path: name.optional(),
+    queue: name.optional(),
+    isNew: z.boolean(),
+    title: storyLine(2000),
+    who: storyLine(400).optional(),
+    changed: storyLine(600).optional(),
+    example: z.object({ request: storyBlock(4000), note: storyLine(400).optional() }).strict().optional(),
+    steps: z.array(z.object({ n: count.nullable(), text: storyLine(2000), data: storyLine(200).optional(), refs: z.array(storyRef).max(16), mark: z.enum(["new", "changed"]).optional() }).strict()).max(20),
+    db: z
+      .array(
+        z.object({
+          table: name,
+          op: storyLine(60),
+          fields: z.array(z.object({ name, type: name.optional(), example: storyLine(300).optional(), meaning: storyLine(400).optional(), checked: z.boolean() }).strict()).max(500),
+          described: z.literal(true).optional(),
+        }).strict(),
+      )
+      .max(250),
+    reply: z.object({ example: storyBlock(4000).optional(), text: storyLine(400).optional() }).strict().optional(),
+    errors: z.array(z.object({ code: name, meaning: storyLine(400) }).strict()).max(500),
+  })
+  .strict();
+const storySchema = z
+  .object({
+    checked: z.boolean(),
+    title: storyLine(300).optional(),
+    number: z.number().int().positive().optional(),
+    problem: z.object({ text: z.array(storyLine(800)).max(10), from: z.array(z.object({ id: name, label: name }).strict()).max(20) }).strict().optional(),
+    does: z.array(storyLine(400)).max(10).optional(),
+    journey: z
+      .array(
+        z.object({ who: storyLine(200), what: storyLine(300), happens: storyLine(800), before: storyLine(800).optional(), apis: z.array(name).max(60), auto: z.boolean().optional() }).strict(),
+      )
+      .max(20)
+      .optional(),
+    groups: z.array(z.object({ name: storyLine(2000), note: storyLine(400).optional(), apis: z.array(name).max(60) }).strict()).max(60),
+    apis: z.array(storyApiSchema).max(40),
+    tables: z
+      .array(
+        z.object({
+          name,
+          isNew: z.boolean(),
+          altered: z.literal(true).optional(),
+          about: storyLine(400).optional(),
+          file: name.optional(),
+          line: count.optional(),
+          usedBy: z.array(name).max(200),
+          columns: z.array(z.object({ name, type: name.optional(), generated: z.boolean().optional(), meaning: storyLine(400).optional() }).strict()).max(1000).nullable(),
+        }).strict(),
+      )
+      .max(500),
+    deploy: z.object({ migrations: z.array(name).max(500), env: z.array(z.object({ name, default: name.optional(), file: name, line: count }).strict()).max(500) }).strict(),
+    unitTip: storyLine(400).optional(),
+    throughShared: z.array(z.object({ via: z.array(name).max(50), apis: z.array(name).max(60) }).strict()).max(40).optional(),
+  })
+  .strict();
 
 /** data/pr-summary.json's shape, held to save_pr_review's rules (lengths, no control characters) for everything
  * Claude wrote. Strict: an unknown key anywhere is refused. */
@@ -278,6 +654,7 @@ export const prSummarySchema = z
           .strict(),
       )
       .max(SUMMARY_LIMITS.whereItMatters),
+    journeys: z.array(journey).max(8).optional(),
     writes: z.array(z.object({ name, detected: z.boolean(), notes: itemNotes }).strict()).max(SUMMARY_LIMITS.writes),
     furtherAlong: z.array(z.object({ repo: name, names: z.array(name).max(200) }).strict()).max(50).optional(),
     readsOnly: z.array(name).max(SUMMARY_LIMITS.readsOnly),
@@ -311,9 +688,12 @@ export const prSummarySchema = z
       )
       .max(SUMMARY_LIMITS.codeToCheck * 2),
     notes: z.array(text(L.line)).max(SUMMARY_LIMITS.notes).optional(),
+    story: storySchema.optional(),
     more: z
       .object({
         whereItMatters: count,
+        journeys: count.optional(),
+        apis: count.optional(),
         writes: count,
         readsOnly: count,
         beforeDeploying: count,
@@ -326,6 +706,54 @@ export const prSummarySchema = z
   .strict()
   // Checked: Claude's date and What it does are there. Draft: nothing of Claude's is.
   .refine((s) => (s.status === "checked" ? s.checkedAt !== undefined && s.whatItDoes !== undefined : s.checkedAt === undefined && s.whatItDoes === undefined && s.notes === undefined));
+
+/** Every journey and stop is the review's own, field for field (only Claude's name and notes are added). */
+function journeysMatch(journeys: SummaryJourney[] | undefined, review: Review): boolean {
+  if (journeys === undefined) return true;
+  const byId = new Map((review.prJourneys ?? []).map((j) => [j.id, j]));
+  return journeys.every((j) => {
+    const r = byId.get(j.id);
+    if (!r || r.name !== j.name || r.isNew !== j.isNew || r.stops.length !== j.stops.length) return false;
+    return j.stops.every((st, i) => {
+      const { claudeNote: _n, ...facts } = st;
+      const mine = facts as unknown as Record<string, unknown>;
+      const theirs = r.stops[i] as unknown as Record<string, unknown>;
+      const keys = new Set([...Object.keys(mine), ...Object.keys(theirs)]);
+      return [...keys].every((k) => mine[k] === theirs[k]);
+    });
+  });
+}
+
+/** The story is the review's own: its APIs, their step links, tables, deploy steps and sources (only Claude's words
+ * are added). */
+function storyMatches(story: SummaryStory | undefined, review: Review): boolean {
+  if (story === undefined) return true;
+  const apis = new Map((review.apis ?? []).map((a) => [a.id, a]));
+  const tables = new Set((review.prTables ?? []).map((t) => t.name));
+  const sources = new Set((review.sources ?? []).map((x) => x.id));
+  const sameRef = (r: StoryRef, st: PrJourneyStop): boolean => r.repo === st.repo && r.file === st.file && r.line === st.line && r.fn === st.fn && r.ref === st.ref;
+  const deploy = review.deploy ?? { migrations: [], env: [] };
+  return (
+    story.apis.length === apis.size &&
+    story.apis.every((a) => {
+      const r = apis.get(a.id);
+      return (
+        r !== undefined &&
+        r.isNew === a.isNew &&
+        r.kind === a.kind &&
+        a.steps.every((st) => st.refs.every((ref) => r.stops.some((x) => sameRef(ref, x)))) &&
+        // a step's Changed / New mark is a fact: one of its stops has it
+        a.steps.every((st) => st.mark === undefined || (!r.isNew && st.refs.some((ref) => r.stops.some((x) => sameRef(ref, x) && x.mark === st.mark))))
+      );
+    }) &&
+    [...story.groups.flatMap((g) => g.apis), ...(story.journey ?? []).flatMap((j) => j.apis)].every((id) => apis.has(id)) &&
+    JSON.stringify(story.throughShared ?? []) === JSON.stringify(throughSharedOf(review.apis ?? [])) &&
+    story.tables.every((t) => tables.has(t.name) && t.usedBy.every((id) => apis.has(id))) &&
+    (story.problem?.from ?? []).every((x) => sources.has(x.id)) &&
+    (story.number === undefined || story.number === review.prNumber) &&
+    JSON.stringify(story.deploy) === JSON.stringify({ migrations: deploy.migrations.map((m) => m.file), env: deploy.env })
+  );
+}
 
 export type CheckedSummary = { ok: true; summary: PrSummary } | { ok: false; why: "shape" | "names" };
 
@@ -349,6 +777,8 @@ export function checkPrSummary(raw: unknown, review: Review): CheckedSummary {
     (s.furtherAlong ?? []).every((x) => x.names.every((n) => among(n, f.tables, f.queues))) &&
     s.readsOnly.every((n) => among(n, f.tables, f.queues)) &&
     s.beforeDeploying.every((r) => among(r.file, f.files)) &&
-    s.codeToCheck.every((x) => among(x.name, f.functions) && among(x.file, f.files) && (x.ref === undefined || refs.has(x.ref)));
+    s.codeToCheck.every((x) => among(x.name, f.functions) && among(x.file, f.files) && (x.ref === undefined || refs.has(x.ref))) &&
+    journeysMatch(s.journeys, review) &&
+    storyMatches(s.story, review);
   return ok ? { ok: true, summary: s } : { ok: false, why: "names" };
 }

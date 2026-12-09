@@ -2,7 +2,7 @@
 // Pack test, MCP step: drive the INSTALLED `codeloom serve` over stdio with the MCP SDK client that npm
 // installed next to it (pack-test.sh copies this file into the temp install folder, so the bare import
 // below resolves to <install>/node_modules/@modelcontextprotocol/sdk, not the monorepo's copy).
-// Checks: tools/list is exactly the catalogue (v0.6: 29 tools), and workspace_overview answers with the 3 demo-shop repos.
+// Checks: tools/list is exactly the catalogue (v0.7: 31 tools), and workspace_overview answers with the 3 demo-shop repos.
 // Usage: node pack-test-mcp.mjs <codeloom bin> <workspace dir>
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -25,7 +25,9 @@ const CATALOGUE = [
   "list_views",
   "map_gaps",
   "match_specs",
+  "pr_api",
   "pr_check_packet",
+  "pr_table",
   "record_check",
   "reindex",
   "save_journeys",

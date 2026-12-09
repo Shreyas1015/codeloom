@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { dataError } from "../errors.js";
 import { buildReview, reviewTarget } from "../review/build.js";
 import { checkedOn, renderReviewDraft } from "../review/markdown.js";
+import { type PrInfo, readBodyFile } from "../review/pr-info.js";
 import { loadPrReview, type SavedPrReview } from "../review/saved.js";
 import { buildPrSummary, checksThis, type PrSummary } from "../review/summary.js";
 import { buildSnapshotSite } from "../snapshot/site.js";
@@ -46,6 +47,8 @@ export interface PrOptions {
   port?: number;
   /** Where to write the snapshot. Default `<ws>/.codeloom/pr/<short head>/`. */
   out?: string;
+  /** `--body-file <f>`: the PR description (else `deps.prInfo`, e.g. gh on GitHub). */
+  bodyFile?: string;
 }
 
 export interface PrDeps extends ReviewRunDeps {
@@ -55,6 +58,9 @@ export interface PrDeps extends ReviewRunDeps {
   open: (url: string) => void;
   /** Serves the snapshot folder on 127.0.0.1 (web/static-site.ts serveStaticSite). */
   serve: (dir: string, port: number | undefined) => Promise<{ url: string; close(): Promise<void> }>;
+  /** The PR's title and description when there is no --body-file (the CLI: gh on GitHub, review/pr-info.ts); never
+   * required — undefined when unknown. */
+  prInfo?: (dir: string) => PrInfo | undefined;
 }
 
 export interface PrResult {
@@ -187,7 +193,14 @@ export async function runPrCommand(start: string, opts: PrOptions, deps: PrDeps)
   const target = reviewTarget(start, opts.repo !== undefined ? { repoId: opts.repo } : {});
   const base = opts.base ?? defaultBaseRef(target.dir);
   if (opts.base === undefined) deps.print(`Comparing with ${base}${target.repoId !== "" ? ` (repo "${target.repoId}")` : ""}.`);
-  const review = buildReview(start, base, opts.repo !== undefined ? { repoId: opts.repo } : {});
+  // The PR's own description (0.7 story sources): --body-file, else what deps.prInfo finds (gh on GitHub), else none.
+  const info: PrInfo = opts.bodyFile !== undefined ? { body: readBodyFile(opts.bodyFile) } : (deps.prInfo?.(target.dir) ?? {});
+  const review = buildReview(start, base, {
+    ...(opts.repo !== undefined ? { repoId: opts.repo } : {}),
+    ...(info.body !== undefined ? { prBody: info.body } : {}),
+    ...(info.title !== undefined ? { prTitle: info.title } : {}),
+    ...(info.number !== undefined ? { prNumber: info.number } : {}),
+  });
 
   // Claude's check: a saved review of this very diff is reused (unless --recheck); otherwise only with consent.
   const loadSaved = (): SavedPrReview | null => {
@@ -195,11 +208,14 @@ export async function runPrCommand(start: string, opts: PrOptions, deps: PrDeps)
     return checksThis(review, saved) ? saved : null;
   };
   const saved = loadSaved();
-  let checked: SavedPrReview | null = opts.recheck ? null : saved;
+  // A review saved before 0.7 has no story for the page: it is kept, but not reused as if it were a full check.
+  const noStory = saved !== null && saved.story === undefined;
+  let checked: SavedPrReview | null = opts.recheck || noStory ? null : saved;
   if (checked !== null) {
     const on = checkedOn(checked.savedAt);
     deps.print(`Reusing Claude's review from ${on || "earlier"} (run with --recheck to check again).`);
   } else {
+    if (noStory && opts.recheck !== true) deps.print("Claude's earlier review of this PR has no story for the page (it is from before 0.7): a check now writes one.");
     const consent =
       opts.check === true || opts.recheck === true || (deps.interactive && deps.claude !== null && (await deps.confirm(CHECK_PR_QUESTION, false)));
     if (consent) {
@@ -208,8 +224,11 @@ export async function runPrCommand(start: string, opts: PrOptions, deps: PrDeps)
       if (result.ran && !fresh) warn(notSavedLine(result));
       // A check that saved nothing (or could not run) leaves any earlier review of this head in place.
       checked = fresh ? result.checked : saved;
-    } else if (deps.claude === null && deps.interactive) {
-      deps.print('Claude Code is not on PATH, so this is codeloom\'s draft (not checked by Claude). With Claude Code installed, run "codeloom pr --check".');
+    } else {
+      checked = saved;
+      if (deps.claude === null && deps.interactive) {
+        deps.print('Claude Code is not on PATH, so this is codeloom\'s draft (not checked by Claude). With Claude Code installed, run "codeloom pr --check".');
+      }
     }
   }
 

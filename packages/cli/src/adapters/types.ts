@@ -1,7 +1,7 @@
 import type ts from "typescript";
 import type { QFlowFile } from "./queue-flow.js";
 import type {
-  DbAccess, ExchangeDef, HttpCall, HttpClient, Loc, ModelDef, Mount, QueueOp, Route, RouterDef, TableDef, UiPage,
+  ColumnDef, DbAccess, ExchangeDef, HttpCall, HttpClient, Loc, ModelDef, Mount, QueueOp, Route, RouterDef, TableDef, UiPage,
 } from "../store/schemas.js";
 
 /** A route as an adapter sees it: `handlerImport` is the raw module specifier of an imported
@@ -217,6 +217,31 @@ export function packageRelative(rel: string, ctx: AdapterContext): string | unde
   return rel.startsWith(`${ctx.packageRoot}/`) ? rel.slice(ctx.packageRoot.length + 1) : undefined;
 }
 
+/** 0.7 §2a: one migration's change to a table's columns (knex `alterTable`, `ALTER TABLE …`), applied by
+ * `finalizeEndpoints` to the table's columns in file order. Never written to endpoints.json. */
+export interface TableChangeDraft {
+  table: string;
+  file: string;
+  line: number;
+  add: ColumnDef[];
+  drop: string[];
+  rename: Array<{ from: string; to: string }>;
+  /** `.alter()` / `ALTER COLUMN … TYPE` / `SET NOT NULL`: only the fields it states. */
+  modify: Array<Partial<ColumnDef> & { name: string }>;
+  /** The change could not be read: the table's columns are unknown from here on. */
+  unknown?: boolean;
+}
+
+/** 0.7 §2a: the columns a model class/schema declares (Lucid `@column`, TypeORM `@Column`, Mongoose schema
+ * paths), for a table no migration in the repo describes. Never written to endpoints.json. */
+export interface ModelColumnsDraft {
+  table: string;
+  file: string;
+  columns: ColumnDef[];
+  /** Prisma: each scalar field's column name (`customerId` -> "customer_id"), to name the columns an access touches. */
+  fields?: Record<string, string>;
+}
+
 export interface EndpointsPart {
   pages: UiPage[];
   httpCalls: HttpCallDraft[];
@@ -247,6 +272,10 @@ export interface EndpointsPart {
   reExports: ReExportDraft[];
   /** Adonis: calls that may register another function's routes. */
   routeRegistrars: RouteRegistrarDraft[];
+  /** 0.7 §2a: column changes made by alter migrations. */
+  tableChanges: TableChangeDraft[];
+  /** 0.7 §2a: columns declared by models. */
+  modelColumns: ModelColumnsDraft[];
 }
 
 export function emptyPart(): EndpointsPart {
@@ -254,5 +283,6 @@ export function emptyPart(): EndpointsPart {
     pages: [], httpCalls: [], httpClients: [], routes: [], mounts: [], routers: [], dbAccess: [], tables: [], models: [],
     queues: [], queueDrafts: [], queueLiteralExports: [], queueWrapperExports: [], queueWrapperCalls: [],
     exchanges: [], exchangeDrafts: [], queueFlow: [], reExports: [], routeRegistrars: [],
+    tableChanges: [], modelColumns: [],
   };
 }

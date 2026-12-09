@@ -304,6 +304,7 @@ const RawSchemas: Record<string, z.ZodObject> = {
         .strict(),
       hunks: z.array(z.object({ name: str, file: str, at: str, lines: z.array(str) }).strict()),
       commits: z.array(str),
+      journeys: z.array(z.object({ id: str, name: str, isNew: z.boolean(), stops: z.array(str) }).strict()),
       facts: z
         .object({
           functions: z.array(str),
@@ -316,9 +317,45 @@ const RawSchemas: Record<string, z.ZodObject> = {
         })
         .strict(),
       cut: z.array(str),
+      overview: z
+        .object({
+          sources: z.array(z.object({ id: str, label: str, text: str }).strict()),
+          apis: z.array(
+            z.object({
+              id: str, kind: str, name: str, isNew: z.boolean(), handler: str, at: str, stops: int, tables: z.array(str),
+              requestFields: z.array(str).optional(), errorCodes: z.array(str).optional(),
+            }).strict(),
+          ),
+          apisMore: int,
+          tables: z.array(z.object({ name: str, isNew: z.boolean(), altered: z.boolean(), columns: z.array(str).nullable().optional(), usedBy: z.array(str) }).strict()),
+          deploy: z.object({ migrations: z.array(str), env: z.array(str) }).strict(),
+        })
+        .strict()
+        .optional(),
     })
     .strict(),
-  save_pr_review: z.object({ saved: z.literal(true), head: str.regex(/^[0-9a-f]{40}$/), path: str, checkedOn: str.regex(/^\d{4}-\d{2}-\d{2}$/) }).strict(),
+  save_pr_review: z
+    .object({
+      saved: z.literal(true), head: str.regex(/^[0-9a-f]{40}$/), path: str, checkedOn: str.regex(/^\d{4}-\d{2}-\d{2}$/),
+      story: z.literal(true).optional(), warnings: z.array(str).optional(),
+    })
+    .strict(),
+  pr_api: z
+    .object({
+      head: str, id: str, kind: z.enum(["route", "consumer", "page"]), method: str.optional(), path: str.optional(), queue: str.optional(),
+      repo: str, file: str, line: int, handler: str, isNew: z.boolean(), stops: z.array(z.object({ id: str }).loose()),
+      tables: z.array(z.object({ table: str, ops: z.array(str), columns: z.array(str), stop: str, tableColumns: z.array(z.object({ name: str, type: str.optional() }).strict()).nullable() }).strict()),
+      requestFields: z.array(str), errorCodes: z.array(str),
+      code: z.array(z.object({ stop: str, repo: str, file: str, start: int, end: int, text: z.string(), sameAs: str.optional() }).strict()),
+    })
+    .strict(),
+  pr_table: z
+    .object({
+      head: str, name: str, isNew: z.boolean(), altered: z.boolean(), file: str.optional(), line: int.optional(),
+      columns: z.array(z.object({ name: str }).loose()).nullable(), usedBy: z.array(str),
+      migration: z.object({ file: str, text: z.string() }).strict().optional(),
+    })
+    .strict(),
   map_gaps: z
     .object({
       open: int.nonnegative(),
@@ -840,6 +877,9 @@ describe("MCP contract on demo-shop", { timeout: 90_000 }, () => {
     await invalid(c, root, "save_pr_review", { head: packet.head, whatItDoes: "" });
     await invalid(c, root, "pr_check_packet", { base: "no-such-ref", repo: "demo-api" });
     await invalid(c, root, "pr_check_packet", { base: "HEAD", repo: "nope" });
+    // 0.7 story: pr_api / pr_table read the kept facts; nothing in this diff, so every id is unknown.
+    await invalid(c, root, "pr_api", { id: "get-nothing" });
+    await invalid(c, root, "pr_table", { name: "ghosts" });
   });
 
   it("map_gaps and save_map_answers: the gaps are listed, an answer is saved and re-linked; invented names write nothing", async () => {

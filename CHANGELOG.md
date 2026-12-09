@@ -1,5 +1,108 @@
 # Changelog
 
+## 0.7.0
+
+The PR page tells the story of a PR: the problem it solves, the journey in plain words, then each API step by
+step down to the database fields it writes.
+
+### The PR page
+
+- **The This PR page tells the story, in four tabs.** From `data/pr-summary.json`'s new `story`:
+  **Overview** — the problem (quoted from the PR, with its source; "No problem statement found — add one to the PR
+  description" when there is none) beside what this PR does, then the journey as numbered steps of made-up people
+  in plain words, with "Before this PR:" and "How it works" links to the APIs (a step the server does on its own has
+  a hollow dashed roundel). **APIs** — a grouped index (title, method pill, path; "+N more") and one API at a time:
+  who calls it, You send (made-up data), What happens step by step (the shared sign-in checks folded into one grey
+  step, data chips, `file:line` links), Database (Field / Example / What it means; a quiet "not checked" mark on a
+  field whose table's columns are unknown), You get back and If it goes wrong, with Previous / Next API.
+  **Database** — a card per table: what it is for, the APIs that use it, what each column means (type and
+  "generated" quietly), "Columns unknown" when codeloom could not read it, and the money-units tip. **Before
+  deploying** — migrations in order, new env vars (default, where read), other risks with Claude's notes.
+- Code opens in a drawer on the right: a changed function whole, new lines green, removed lines red in place, the
+  step's line marked; other code read from the snapshot around the line. Escape closes it.
+- The tab and the open API live in the URL (`?tab=apis&api=put-invoices-id`); arrow keys move between tabs.
+- Without Claude the page still opens with every fact: titles are `METHOD path`, steps are codeloom's stops, tables
+  show names and types, and Overview says "Not checked by Claude yet — run `codeloom pr --check`" and lists the new
+  APIs and tables. The counts, code to check, journeys and changed files stay under a collapsed "For reviewers"; a
+  snapshot without a story keeps the old page.
+- **The PR page reads closer to the hand-made mockup.** The nameplate is "PR #n · title" (the number from
+  `gh pr view` or the snapshot). Examples show JSON pretty-printed, and You send always starts with the request line.
+  An API's Database block shows the tables Claude described in full and the others in one line ("Also reads: a, b —
+  see Database"). The Database tab puts the tables the PR creates or alters first (and counts only those); the
+  tables its APIs only use fold under "Existing tables these APIs use (N)". A changed API says "What this PR changes
+  here" under Who calls it, and its steps that run changed or new code carry a Changed / New pill.
+- **Before deploying lists each item once.** In the PR block, Claude's note on a migration or env var goes on its
+  own line instead of repeating it as a risk line; Docker, CI and schema risks keep theirs. The page shows Claude's
+  env-var notes too.
+- **One line for APIs changed only through a shared function.** Existing APIs whose every changed stop is a
+  function 3 or more APIs pass through are one line in the block ("N existing APIs change only through X — see For
+  reviewers"); on the page their group comes last, folded.
+
+### Claude's words, checked
+
+- **Claude writes the story, codeloom checks every word.** The check packet gains an overview; the new read-only
+  `pr_api` and `pr_table` tools give Claude each API's code and each table's columns. `save_pr_review` takes a
+  `story` and refuses it, with a numbered list, unless every id exists, every new API is covered, steps follow call
+  order, fields are real columns, error codes are in the code, the overview has no code words and every length
+  holds. A request example with fields the code does not read is saved with a warning.
+- **Claude must explain what it saves.** `save_pr_review` now refuses a story where a new table lacks `about` or a
+  meaning for any column (missing ones listed per table; shared audit/version stamps may share one meaning), a new
+  API lacks its page or a `db` entry for a table it writes, any API page lacks a reply, or an existing API's page
+  lacks `changed`. The prompt asks for "Before this PR:" wherever a source supports it and for the request line
+  first, with headers only when they matter.
+- **Claude names the journeys.** The check packet lists the journeys with their stop ids; `save_pr_review` takes
+  `journeyNames` (a plain user-action name per journey id) and `stopNotes` (at most 12 words per stop id) and refuses
+  ids not in the packet, listing them. The block and the page show them as Claude's.
+- **Changed APIs explain their database writes too.** An existing API's page now needs a `db` entry for each
+  table it inserts into, updates or deletes from, like a new API's page.
+
+### Facts from the code
+
+- **Facts per API.** The review lists every new or changed route, consumer or page (new first, at most 40) with its
+  stops in call order, the tables it reads or writes and the columns it names, the request fields its code reads
+  and the error codes it can send; the tables the PR creates or alters; the new migrations and env vars; and the
+  PR's own words — doc sections about the problem, the commit messages and the PR description (`--body-file`, or
+  `gh pr view` on GitHub when gh works).
+- **Table columns.** endpoints.json lists each table's columns (name, type as written, nullable, generated,
+  default, line) from knex/Lucid migrations, raw SQL `CREATE TABLE` (in `.sql` files and in `raw(…)` literals, with a
+  same-file shared-columns `${CONST}` expanded), Prisma, Drizzle, TypeORM, Lucid models and Mongoose schemas. Later
+  `alterTable` / `ALTER TABLE` adds, drops and renames are followed, and the adds are listed in the table's `alters`.
+  What codeloom cannot read stays unknown, never guessed.
+- **Columns an access touches.** Each DB access lists the columns it names with literal keys (`.insert({…})`,
+  `.update({…})`, `.where("col")`, `.select(…)`, Lucid `create`, Prisma `data`/`where`/`select`, simple raw
+  `INSERT` / `UPDATE … SET` / `SELECT`).
+- **Journeys first.** `codeloom review` / `codeloom pr` lead with the journeys the PR touches, right after What it
+  does: new ones (a new route, page or consumer) first, then changed ones, at most 8 ("+N more"). Each journey is
+  the chains of one entry point as one numbered list of stops in call order, down to the tables and queues and the
+  response back: file:line, function and a short note from facts ("writes customers (insert)", "calls
+  CustomerService.create"). New stops are marked 🆕, changed ones ✏️, guessed hops "(guess)"; at most 15 stops,
+  unchanged runs of more than 2 fold to "… N steps". The block shows one arrow line per journey; the page shows the
+  full stop list (expand a fold, click a stop to open its code). They replace "Where it matters"; everything else
+  stays. `--format full` is unchanged.
+- **The PR block tells the story.** `codeloom review` / `codeloom pr` open with The problem, What this PR does, The
+  journey, APIs (one line each), Tables and Before deploying (new migrations in order, new env vars with their
+  default and where they are read). The earlier sections fold under a collapsed "For reviewers". Without Claude the
+  block says "Not checked by Claude yet — run `codeloom pr --check`" and lists the new APIs and tables.
+- `data/pr-summary.json` gains `story` (the facts merged with Claude's words) and `more.apis`; a hosted snapshot
+  rebuilds the story from `review.json` alone.
+- `data/pr-summary.json` carries the journeys; a hosted snapshot rebuilds them from `review.json` alone.
+
+### Fixes
+
+- **Claude gets the code of a big PR.** On a PR of many new files the check packet had no diff hunks and no
+  commit messages: the draft filled the 24,000 characters first. Now the code keeps at least 200 lines (each
+  function that keeps code at least 10, changed ones first, then the new ones a journey reaches) before the
+  packet drops files on no chain, tables only read and functions with no code left; commit lines keep every
+  subject first.
+- **No wrong stops through a name-only guess.** A changed function reached only through a guessed call no longer
+  makes a page or route count in Where it matters, the diagram or the journeys. And a method call is no longer
+  guessed onto a class the caller never imports by its name alone (`request.params()` onto a new service's
+  `params()`): it needs a second sign — an import of the class or its file, the class in the same file, or a
+  receiver named like the class.
+- "Before this PR:" shows once when Claude writes the label into its own text.
+- A review Claude saved before 0.7 (no story) is no longer reused as a full check: `codeloom pr` says so and
+  checks again when you agree; without that the old review is kept.
+
 ## 0.6.0 — 2026-11-20 (GitHub release and npm)
 
 Index each repo on its own; codeloom connects them into journeys across repos.

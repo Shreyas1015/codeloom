@@ -116,6 +116,58 @@ describe("savePrReview", () => {
   });
 });
 
+describe("save_pr_review: journey names and stop notes (0.7 §2)", () => {
+  async function prWithJourneys() {
+    const root = await setUpFolder();
+    makeApiPr(root);
+    const packet = buildCheckPacket(root, "main", { repoId: "api" });
+    rememberPacket(root, packet);
+    const create = packet.journeys.find((j) => j.name === "Create a customer")!;
+    const changed = create.stops.find((st) => st.includes("CustomerService.create (changed)"))!;
+    return { root, head: packet.head, packet, create, stopId: `${create.id}#${/^#(\d+)/.exec(changed)![1]}` };
+  }
+
+  it("the packet lists the journeys with their stop ids", async () => {
+    const { packet, create } = await prWithJourneys();
+    expect(packet.journeys.map((j) => j.name)).toEqual(["/customers/:id", "Create a customer"]);
+    expect(create.stops).toEqual([
+      "#1 NewCustomerPage", "#2 useCreateCustomer", "#3 POST /api/customers", "#4 CustomersController.store",
+      "#5 CustomerService.create (changed)", "#6 customers", "#7 audit_logs", "#8 CustomersController.store",
+    ]);
+  });
+
+  it("saves Claude's names and notes, and the block shows them as Claude's", async () => {
+    const { root, head, create, stopId } = await prWithJourneys();
+    const { review: checked } = savePrReview(root, {
+      head, whatItDoes: "Creating a customer now also pings a webhook.",
+      journeyNames: { [create.id]: "Saves a customer" },
+      stopNotes: { [stopId]: "now also pings the webhook after the audit row" },
+    }, { now: NOW });
+    expect(checked.journeyNames).toEqual({ [create.id]: "Saves a customer" });
+    expect(loadPrReview(root, head)).toEqual(checked);
+    const out = renderReviewDraft(buildReview(root, "main", { repoId: "api" }), { checked });
+    expect(out).toContain("- ✏️ **Saves a customer** (Claude's name): NewCustomerPage → useCreateCustomer → POST /api/customers → CustomersController.store → CustomerService.create ✏️ → customers → audit\\_logs\n  - ✏️ CustomerService.create — Claude: now also pings the webhook after the audit row");
+  });
+
+  it("refuses journey and stop ids that are not in the packet, listing them, and notes over 12 words", async () => {
+    const { root, head, create } = await prWithJourneys();
+    const bad = refusal(() => savePrReview(root, {
+      head, whatItDoes: "x.",
+      journeyNames: { ch_000000000000: "Invented", [create.id]: "Saves a customer" },
+      stopNotes: { [`${create.id}#14`]: "nothing here" },
+    }, { now: NOW }));
+    expect(bad.message).toContain('journeyNames: not a journey id in the packet: "ch_000000000000"');
+    expect(bad.message).toContain(`stopNotes: not a stop id in the packet: "${create.id}#14"`);
+    const long = refusal(() => savePrReview(root, {
+      head, whatItDoes: "x.", stopNotes: { [`${create.id}#5`]: "one two three four five six seven eight nine ten eleven twelve thirteen" },
+    }, { now: NOW }));
+    expect(long.message).toContain("at most 12 words");
+    const shape = refusal(() => savePrReview(root, { head, whatItDoes: "x.", journeyNames: { "POST /api/customers": "Saves" } }, { now: NOW }));
+    expect(shape.message).toContain('journeyNames: not a journey id in the packet: "POST /api/customers"');
+    expect(existsSync(join(root, ".codeloom", "reviews", `${head}.json`))).toBe(false);
+  });
+});
+
 describe("renderReviewDraft with a checked review", () => {
   it('shows "Checked by Claude <date>" and Claude\'s lines instead of the draft\'s', async () => {
     const { root, head } = await prWithPacket();
@@ -125,7 +177,9 @@ describe("renderReviewDraft with a checked review", () => {
     expect(out).toContain("_Checked by Claude 2026-11-16._");
     expect(out).not.toContain("Draft by codeloom");
     expect(out).toContain("**What it does:** Creating a customer now also pings an optional webhook, and looking one up accepts a string id.");
-    expect(out).toContain("**Where it matters:**\n- ` /customers/new ` — the new-customer form");
+    // 0.7: the journeys replace Where it matters, even when Claude ranked entries the old way.
+    expect(out).not.toContain("Where it matters");
+    expect(out).toContain("**Journeys:**\n- ✏️ **/customers/:id**: ");
     // Claude's notes sit beside the detected facts; nothing detected is replaced.
     expect(out).toContain("**What it writes:** ` audit_logs `, ` customers ` (Claude: one new row)");
     expect(out).toContain(

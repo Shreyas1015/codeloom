@@ -58,7 +58,9 @@ When Claude Code is connected, `init` can also ask it to name your journeys righ
 `/mcp__codeloom__name-journeys` yourself any time. Claude groups the request chains into named journeys,
 and the dashboard updates by itself. codeloom never starts Claude without asking first.
 
-On a PR branch: `npx codeloom pr` — one page that shows what the PR does (and, if you say so, checked by Claude).
+On a PR branch: `npx codeloom pr` — one page that tells the PR's story: the problem it solves, the journey in
+plain words, then each API step by step (what you send, what happens, the database fields it writes, what comes
+back). Facts come from the code; if you say so, Claude adds the plain words and codeloom checks every one.
 
 `init` also adds a git hook that re-indexes after each commit (when you chose to commit its files). Install
 codeloom globally (`npm i -g codeloom`) so the hook keeps working after the npx cache is cleared.

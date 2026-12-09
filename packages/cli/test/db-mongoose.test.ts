@@ -153,7 +153,7 @@ describe("H9: mongoose models name their collection, never the model's own name"
     expect(detectDb(parsed("src/models/c.ts", `
       const Customer = model("Customer", schema);
       export const a = () => Customer.find();
-    `), ctxWith("express"))).toEqual({ dbAccess: [], tables: [], models: [] });
+    `), ctxWith("express"))).toEqual({ dbAccess: [], tables: [], models: [], tableChanges: [], modelColumns: [] });
   });
 });
 

@@ -186,7 +186,13 @@ describe("buildReview — the 0.5 draft facts", () => {
     expect(out).toContain("### 🗺 codeloom review map");
     expect(out).toContain("_Draft by codeloom — not checked._");
     expect(out).toContain("**What it does:** _(Claude fills this in when it checks the PR.)_");
-    expect(out).toContain("**Where it matters:**\n- **Create a customer** — page ` /customers/new ` (web)\n- page ` /customers/:id ` (web)");
+    // 0.7: one arrow line per journey replaces Where it matters.
+    expect(out).toContain(
+      "**Journeys:**\n" +
+        "- ✏️ **/customers/:id**: CustomerPage → getCustomer → GET /api/customers/:id → CustomersController.show → CustomerService.find ✏️ → customers\n" +
+        "- ✏️ **Create a customer**: NewCustomerPage → useCreateCustomer → POST /api/customers → CustomersController.store → CustomerService.create ✏️ → customers → audit\\_logs\n\n**What it writes:**",
+    );
+    expect(out).not.toContain("Where it matters");
     expect(out).toContain("**What it writes:** ` audit_logs `, ` customers `");
     expect(out).not.toContain("Reads only:");
     expect(out).toContain("**⚠ Before deploying:**\n- Migration: ` api/database/migrations/1730000000002_add_phone_to_customers.ts ` — new file");
@@ -365,6 +371,28 @@ describe("renderReviewDraft", () => {
     expect(out).toContain("- ` CustomerService.create ` — new, +4/-0");
   });
 
+  it("0.7: one arrow line per journey — folds and left-out steps as one count, repeats once, a guess marked, no response stop, labels escaped", () => {
+    const st = (n: number, p: Partial<NonNullable<Review["prJourneys"]>[number]["stops"][number]>) => ({
+      id: `ch_000000000001#${n}`, repo: "api", file: "a.ts", line: n, fn: `S${n}`, kind: "function", note: "", mark: null, guess: false, ref: `r${n}`, ...p,
+    });
+    const review = draftReview({
+      prJourneys: [{
+        id: "ch_000000000001", name: "POST /api/[x](y)", isNew: true, repoSpan: ["api"],
+        stops: [
+          st(1, { fn: "POST /api/x", kind: "route", mark: "new" }),
+          st(2, { folded: true }), st(3, { folded: true, skipped: 2 }), st(4, { folded: true }),
+          st(5, { fn: "Svc.save", mark: "changed", guess: true }),
+          st(6, { fn: "invoice_lines", kind: "db" }), st(7, { fn: "invoice_lines", kind: "db" }),
+          st(8, { fn: "Ctrl.save", kind: "back" }),
+        ],
+      }],
+      prJourneysMore: 4,
+    });
+    const out = renderReviewDraft(review);
+    expect(out).toContain("**Journeys:**\n- 🆕 **POST /api/\\[x\\]\\(y\\)**: POST /api/x 🆕 → … 5 steps → Svc.save ✏️ (guess) → invoice\\_lines\n- +4 more");
+    expect(out).not.toContain("Ctrl.save");
+  });
+
   it("escapes every label: journey names, entry labels, risk details and diagram labels", () => {
     const evil = "[x](https://evil.example) <b>|*";
     const out = renderReviewDraft(
@@ -534,7 +562,8 @@ describe("buildReview — v0.5 acceptance: UI changes and proxied calls", () => 
     const review = buildReview(root, "main", { repoId: "web" });
     expect(review.entries).toEqual([{ kind: "route", label: "POST /billing/invoices/:id/pay", repo: "billing" }]);
     expect(review.writes).toContain("invoices");
-    expect(renderReviewDraft(review)).toMatch(/route ` ?POST \/billing\/invoices\/:id\/pay ?` \(billing\)/);
+    // 0.7: the journeys replace Where it matters; the journey is named by the route it reaches.
+    expect(renderReviewDraft(review)).toMatch(/- ✏️ \*\*POST \/billing\/invoices\/:id\/pay\*\*: payInvoiceViaCore ✏️ → POST \/billing\/invoices\/:id\/pay → /);
   }, 60_000);
 
   it("suppresses the UI repo's own catch-all proxy route as an entry, listing the proxied backend route instead", async () => {
@@ -573,8 +602,9 @@ describe("buildReview — v0.5 acceptance: UI changes and proxied calls", () => 
     const review = buildReview(root, "main", { repoId: "web" });
     expect(review.entries).toEqual([{ kind: "route", label: "POST /billing/invoices/:id/pay", repo: "billing" }]);
     const draft = renderReviewDraft(review);
-    expect(draft).toMatch(/route ` ?POST \/billing\/invoices\/:id\/pay ?` \(billing\)/);
+    expect(draft).toMatch(/- ✏️ \*\*POST \/billing\/invoices\/:id\/pay\*\*: payInvoiceViaCore ✏️ → POST \/billing\/invoices\/:id\/pay → /);
     expect(draft).not.toMatch(/api\/core/);
+    expect(review.prJourneys!.flatMap((j) => j.stops).filter((st) => st.kind === "route").map((st) => st.fn)).toEqual(["POST /billing/invoices/:id/pay"]);
   }, 60_000);
 });
 

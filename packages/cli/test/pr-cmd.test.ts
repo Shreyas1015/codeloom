@@ -9,7 +9,8 @@ import { type HeadlessRun, runClaudeHeadless, type SpawnLike } from "../src/clau
 import { runIndex } from "../src/commands/index-cmd.js";
 import { defaultBaseRef, PR_KEEP, PR_OWNED_MARKER, PR_OWNED_TEXT, type PrDeps, type PrResult, runPrCommand } from "../src/commands/pr.js";
 import { CHECK_PR_QUESTION } from "../src/commands/review.js";
-import { buildCheckPacket } from "../src/review/packet.js";
+import { prCheckPacketTool } from "../src/mcp/tools/pr-review.js";
+import { buildCheckPacket, type CheckPacket } from "../src/review/packet.js";
 import { rememberPacket, savePrReview } from "../src/review/saved.js";
 import type { PrSummary } from "../src/review/summary.js";
 import { serveStaticSite } from "../src/web/static-site.js";
@@ -166,7 +167,7 @@ describe("codeloom pr", () => {
     });
     const result = await prRun(root, { repo: "api" }, h);
     expect(h.runs).toHaveLength(1);
-    expect(h.runs[0]!.allowedTools).toEqual(["mcp__codeloom__save_pr_review"]);
+    expect(h.runs[0]!.allowedTools).toEqual(["mcp__codeloom__pr_api", "mcp__codeloom__pr_table", "mcp__codeloom__save_pr_review"]);
     expect(h.runs[0]!.cwd).toBe(root);
     const s = summaryAt(result.outDir);
     expect(s.status).toBe("checked");
@@ -186,9 +187,9 @@ describe("codeloom pr", () => {
 
   it("a saved review for this head is reused without asking again", async () => {
     const root = await apiPr();
-    const packet = buildCheckPacket(root, "main", { repoId: "api" });
-    rememberPacket(root, packet);
-    savePrReview(root, { head: packet.head, whatItDoes: "Already checked." });
+    // the check packet tool keeps the story facts a saved story is checked against
+    const packet = prCheckPacketTool(root, { base: "main", repo: "api" }) as unknown as CheckPacket;
+    savePrReview(root, { head: packet.head, whatItDoes: "Already checked.", story: {} });
     const h = harness({ claude: "/opt/bin/claude", interactive: true, answer: true });
     const result = await prRun(root, { repo: "api" }, h);
     expect(h.asked).toEqual([]);
@@ -309,9 +310,8 @@ describe("codeloom pr — review round 1", () => {
 
   it("M4: a reused review says so; --recheck runs the check again and replaces it", async () => {
     const root = await apiPr();
-    const packet = buildCheckPacket(root, "main", { repoId: "api" });
-    rememberPacket(root, packet);
-    savePrReview(root, { head: packet.head, whatItDoes: "First check." }, { now: () => new Date("2026-11-16T10:00:00Z") });
+    const packet = prCheckPacketTool(root, { base: "main", repo: "api" }) as unknown as CheckPacket;
+    savePrReview(root, { head: packet.head, whatItDoes: "First check.", story: {} }, { now: () => new Date("2026-11-16T10:00:00Z") });
 
     const reuse = harness({ claude: "/opt/bin/claude" });
     const a = await prRun(root, { repo: "api", open: false }, reuse);
@@ -326,6 +326,28 @@ describe("codeloom pr — review round 1", () => {
     expect(recheck.runs).toHaveLength(1);
     expect(summaryAt(b.outDir).whatItDoes).toBe("Second check.");
     expect(recheck.printed.join("\n")).not.toContain("Reusing Claude's review");
+  });
+
+  it("0.7: a review saved before 0.7 (no story) is not reused as a full check: --check writes the story; without consent it is kept", async () => {
+    const root = await apiPr();
+    const packet = buildCheckPacket(root, "main", { repoId: "api" });
+    rememberPacket(root, packet);
+    savePrReview(root, { head: packet.head, whatItDoes: "Old check." });
+    prCheckPacketTool(root, { base: "main", repo: "api" });
+
+    const keep = harness({ claude: "/opt/bin/claude" });
+    const a = await prRun(root, { repo: "api", open: false }, keep);
+    expect(keep.printed.join("\n")).toContain("has no story for the page (it is from before 0.7)");
+    expect(keep.printed.join("\n")).not.toContain("Reusing Claude's review");
+    expect(keep.runs).toEqual([]);
+    expect(summaryAt(a.outDir).whatItDoes).toBe("Old check.");
+    await a.close();
+    running.splice(running.indexOf(a), 1);
+
+    const check = harness({ claude: "/opt/bin/claude", during: () => savePrReview(root, { head: packet.head, whatItDoes: "New check.", story: {} }) });
+    const b = await prRun(root, { repo: "api", check: true, open: false }, check);
+    expect(check.runs).toHaveLength(1);
+    expect(summaryAt(b.outDir).whatItDoes).toBe("New check.");
   });
 
   it("M4: --recheck without claude on PATH runs nothing, says so, and keeps the saved review", async () => {
@@ -391,10 +413,10 @@ describe("serveStaticSite", () => {
 });
 
 describe("codeloom pr (cli wiring)", () => {
-  it("registers --base, --repo, --check, --recheck, --no-open, --port and --out", () => {
+  it("registers --base, --body-file, --repo, --check, --recheck, --no-open, --port and --out", () => {
     const cmd = buildProgram().commands.find((c) => c.name() === "pr")!;
     expect(cmd).toBeDefined();
-    expect(cmd.options.map((o) => o.long).sort()).toEqual(["--base", "--check", "--no-open", "--out", "--port", "--recheck", "--repo"]);
+    expect(cmd.options.map((o) => o.long).sort()).toEqual(["--base", "--body-file", "--check", "--no-open", "--out", "--port", "--recheck", "--repo"]);
   });
 
   it("a bad --port is a usage error (exit 2)", async () => {

@@ -2,6 +2,8 @@
 // (markdown.ts) and a Mermaid diagram (mermaid.ts). Built once by build.ts from the existing
 // impact_of_diff, functionExtents, journeysForChains and listSpecs; nothing here reaches outside the repo.
 
+import type { ColumnDef } from "../store/schemas.js";
+
 /** One diff hunk, lines kept in order with their leading " " (context), "+" (added) or "-" (removed). */
 export interface ReviewHunk {
   oldStart: number;
@@ -94,6 +96,99 @@ export interface ReviewEntry {
   repo: string;
 }
 
+/** 0.7 §1: one stop of a PR journey, in call order. `id` is "<journey id>#<n>" (n from 1, its place in the
+ * journey's own stop list) — what Claude's stop notes are keyed by. */
+export interface PrJourneyStop {
+  id: string;
+  repo: string;
+  file: string;
+  line: number;
+  /** The function (or the route's "METHOD /path", the table or queue name) shown at this stop. */
+  fn: string;
+  /** The chain stop's kind (page/call/route/handler/function/db/publish/consume), or "back" for the
+   * response going back to the caller. */
+  kind: string;
+  /** What happens here, from facts (the stop kind, db op, queue or call target). */
+  note: string;
+  /** 🆕 new in this PR, ✏️ changed in it, or untouched. */
+  mark: "new" | "changed" | null;
+  /** Reached only through a guessed hop (a name-only match): never shown as if it were real. */
+  guess: boolean;
+  /** The ReviewNodeChange.ref of this stop's changed function (opens its diff), else the chain stop's ref. */
+  ref: string;
+  /** In an unchanged run of more than 2 stops: hidden behind "… N unchanged steps" until expanded. */
+  folded?: true;
+  /** Stops of the chain left out before this one (a journey shows at most 15). */
+  skipped?: number;
+}
+
+/** 0.7 §1: a journey this PR touches — the chains of one entry point (a page, route or queue consumer)
+ * merged into one numbered stop list. `id` is its first chain's id. */
+export interface PrJourney {
+  id: string;
+  /** The map's journey name when one is saved, else the entry ("POST /api/customers"). */
+  name: string;
+  /** The entry point itself is new in this PR (a new route, page or consumer). */
+  isNew: boolean;
+  /** Repos the stops are in, in the order the journey reaches them. */
+  repoSpan: string[];
+  stops: PrJourneyStop[];
+}
+
+/** 0.7 story §2c: one new or changed entry point of the PR (a route, queue consumer or page) — its stops in call
+ * order as the PR journeys build them (ids "<api id>#<n>"), the tables its chain touches, the request fields it
+ * reads and the error codes it can send. Facts only: Claude's words are checked against these. */
+export interface PrApi {
+  /** Stable slug: "put-api-invoices-id", "consume-invoice-paid", "page-invoices". */
+  id: string;
+  kind: "route" | "consumer" | "page";
+  method?: string;
+  path?: string;
+  queue?: string;
+  /** Where the handler is (the first handler stop; else the entry stop). */
+  repo: string;
+  file: string;
+  line: number;
+  handler: string;
+  isNew: boolean;
+  /** As a PR journey's stops (≤ 15, folds, marks); a stop in a middleware file has kind "middleware". */
+  stops: PrJourneyStop[];
+  /** Each table the chain reads or writes: its ops, the columns the accesses name (literal keys only), and the
+   * stop (id) of its first access. */
+  tables: { table: string; ops: string[]; columns: string[]; stop: string }[];
+  /** Literal request fields read on the chain (request.input('x'), req.body.x, validator keys). */
+  requestFields: string[];
+  /** Literal error codes ("INVOICE_STALE") and status numbers ("409") the chain's code throws or sends. */
+  errorCodes: string[];
+}
+
+/** 0.7 story §2c: a table the PR creates or alters, or one its APIs touch. `columns` null = unknown. */
+export interface PrTableFacts {
+  name: string;
+  isNew: boolean;
+  altered: boolean;
+  file?: string;
+  line?: number;
+  columns: ColumnDef[] | null;
+  /** Ids of the APIs (Review.apis) that touch it. */
+  usedBy: string[];
+}
+
+/** 0.7 story §2c: what to do before deploying — the new migrations (in order, with the tables each creates or
+ * alters) and the new env vars (with their default, where read). */
+export interface PrDeployFacts {
+  migrations: { file: string; tables: string[] }[];
+  env: { name: string; default?: string; file: string; line: number }[];
+}
+
+/** 0.7 story §2c: a piece of the PR's own words Claude may quote for the problem: a doc section ("doc:<path>#<heading>"),
+ * a commit message ("commit:<sha7>") or the PR description ("pr:body"). `text` is clipped. */
+export interface PrSource {
+  id: string;
+  label: string;
+  text: string;
+}
+
 /** The impact of one diff, ready to render as a PR block (markdown.ts) or inspect as JSON. */
 export interface Review {
   version: 1;
@@ -130,4 +225,22 @@ export interface Review {
   readsOnly: string[];
   /** Files to look at before deploying: migrations/schema, env, Docker, CI. */
   risks: ReviewRisk[];
+  /** 0.7 §1: the journeys this PR touches, new first, then by changed stops; at most 8. Absent in review.json
+   * written before 0.7. */
+  prJourneys?: PrJourney[];
+  /** How many more journeys were left out of `prJourneys`. */
+  prJourneysMore?: number;
+  /** 0.7 story §2c: every new or changed entry point (new first; at most 40, `apisMore` counts the rest). Absent in
+   * review.json written before the story. */
+  apis?: PrApi[];
+  apisMore?: number;
+  /** 0.7 story §2c: the tables the PR creates or alters, then the other tables its APIs touch. */
+  prTables?: PrTableFacts[];
+  deploy?: PrDeployFacts;
+  /** 0.7 story §2c: the PR's own words (doc sections, commits, the PR description). */
+  sources?: PrSource[];
+  /** The PR's title: given (GitHub's, via `codeloom pr`), else the branch's first commit subject. */
+  prTitle?: string;
+  /** The PR's number (GitHub's, via `codeloom pr`), when known. */
+  prNumber?: number;
 }

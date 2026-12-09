@@ -4,7 +4,7 @@ import { renderChangedPath, renderMermaid } from "./mermaid.js";
 import { FILE_KINDS, fileKind } from "./paths.js";
 import { GITHUB_BODY_LIMIT } from "./pr-body.js";
 import type { SavedPrReview } from "./saved.js";
-import { buildPrSummary, type PrSummary, type SummaryCode, type SummaryWhere } from "./summary.js";
+import { buildPrSummary, type PrSummary, type SummaryCode, type SummaryJourney, type SummaryRisk, type SummaryStory, type SummaryWhere } from "./summary.js";
 import type { Review, ReviewEntry, ReviewFile, ReviewRisk } from "./types.js";
 
 /** PR description bodies and files this block is embedded in (spec §4) may show at most this many
@@ -284,6 +284,57 @@ function whereItMatters(s: PrSummary): string[] {
   return ["**Where it matters:**", ...withMore(s.whereItMatters.map(whereLine), s.more.whereItMatters)];
 }
 
+const MARK_ICON: Record<string, string> = { new: "🆕", changed: "✏️" };
+
+/** One stop of a journey's arrow line: its function (or route, table, queue), then 🆕 / ✏️ / "(guess)". */
+function arrowStop(st: SummaryJourney["stops"][number]): string {
+  const mark = typeof st.mark === "string" && Object.hasOwn(MARK_ICON, st.mark) ? ` ${MARK_ICON[st.mark]}` : "";
+  return `${escapeMarkdownInline(String(st.fn))}${mark}${st.guess === true ? " (guess)" : ""}`;
+}
+
+/** "a → b ✏️ → … 3 steps → table": the journey's stops (not the response back), folded and left-out runs as one
+ * "… N steps". */
+function arrowLine(j: SummaryJourney): string {
+  const parts: string[] = [];
+  let hidden = 0;
+  const flush = (): void => {
+    if (hidden > 0) parts.push(`… ${plural(hidden, "step")}`);
+    hidden = 0;
+  };
+  for (const st of j.stops) {
+    hidden += safeCount(st.skipped);
+    if (st.kind === "back") continue;
+    if (st.folded === true) {
+      hidden++;
+      continue;
+    }
+    flush();
+    const part = arrowStop(st);
+    // A table read then written by the same step reads once ("invoices → invoices" says nothing more).
+    if (parts[parts.length - 1] !== part) parts.push(part);
+  }
+  flush();
+  return parts.join(" → ");
+}
+
+/** Journeys (0.7 §1): one arrow line per journey — 🆕 new ones first, then ✏️ changed ones — with Claude's name
+ * (marked as Claude's) and its notes on stops under it. */
+function journeysSection(s: PrSummary): string[] {
+  const list = s.journeys ?? [];
+  if (list.length === 0) return ["**Journeys:** no entry point on the map reaches the changed code."];
+  const lines = ["**Journeys:**"];
+  for (const j of list) {
+    const name = typeof j.claudeName === "string" ? `**${escapeClaudeText(j.claudeName)}** (Claude's name)` : `**${escapeMarkdownInline(String(j.name))}**`;
+    lines.push(`- ${j.isNew === true ? "🆕" : "✏️"} ${name}: ${arrowLine(j)}`);
+    for (const st of j.stops) {
+      if (typeof st.claudeNote !== "string") continue;
+      const mark = typeof st.mark === "string" && Object.hasOwn(MARK_ICON, st.mark) ? `${MARK_ICON[st.mark]} ` : "";
+      lines.push(`  - ${mark}${escapeMarkdownInline(String(st.fn))} — Claude: ${escapeClaudeText(st.claudeNote)}`);
+    }
+  }
+  return withMore(lines, safeCount(s.more.journeys));
+}
+
 /** What it writes: codeloom's detected writes in the PR's own repo (Claude's note in brackets beside one), then any
  * write Claude added; then "Further along (other services):" for writes only other repos make further along the
  * chains; "Reads only:" after, minus anything Claude says is written. */
@@ -354,11 +405,31 @@ export function renderReviewDraft(review: Review, opts: ReviewDraftOptions = {})
   const lines = [HEADING, ""];
   if (s.status === "checked") {
     const on = checkedOn(s.checkedAt);
-    lines.push(`_Checked by Claude${on ? ` ${on}` : ""}._`, "", `**What it does:** ${escapeClaudeText(String(s.whatItDoes))}`);
+    lines.push(`_Checked by Claude${on ? ` ${on}` : ""}._`);
   } else {
-    lines.push(DRAFT_STATUS, "", `**What it does:** ${WHAT_IT_DOES_PLACEHOLDER}`);
+    lines.push(DRAFT_STATUS);
   }
-  lines.push("", ...whereItMatters(s));
+  const reviewers = reviewerLines(review, s);
+  if (s.story !== undefined) {
+    // 0.7 §1: the story first; the 0.5 sections fold under "For reviewers".
+    lines.push("", ...storyLines(s.story, s));
+    lines.push("", "<details>", "<summary>For reviewers</summary>", "", ...reviewers, "", "</details>");
+  } else {
+    lines.push("", ...reviewers);
+  }
+  const caveat = caveatLine(review);
+  if (caveat) lines.push("", caveat);
+  if (opts.link) lines.push("", `→ Open the full review map: ${opts.link}`);
+  return finish(lines.join("\n"), { link: opts.link });
+}
+
+/** The 0.5 block's sections (What it does, the journeys or Where it matters, what it writes, the risks, the code to
+ * check, Claude's notes, the changed path, the other files). */
+function reviewerLines(review: Review, s: PrSummary): string[] {
+  const lines: string[] = [];
+  lines.push(`**What it does:** ${s.status === "checked" ? escapeClaudeText(String(s.whatItDoes)) : WHAT_IT_DOES_PLACEHOLDER}`);
+  // 0.7: the journeys replace Where it matters (a review.json from before 0.7 has none: Where it matters stays).
+  lines.push("", ...(s.journeys !== undefined ? journeysSection(s) : whereItMatters(s)));
   lines.push("", ...whatItWrites(s));
   const risks = beforeDeploying(s);
   if (risks.length > 0) lines.push("", ...risks);
@@ -368,8 +439,126 @@ export function renderReviewDraft(review: Review, opts: ReviewDraftOptions = {})
   if (diagram !== "") lines.push("", diagram);
   const also = alsoChanged(review);
   if (also.length > 0) lines.push("", ...also);
-  const caveat = caveatLine(review);
-  if (caveat) lines.push("", caveat);
-  if (opts.link) lines.push("", `→ Open the full review map: ${opts.link}`);
-  return finish(lines.join("\n"), { link: opts.link });
+  return lines;
+}
+
+// ---- 0.7 §1: the story block --------------------------------------------------------------------------------------
+
+export const NOT_CHECKED_LINE = "_Not checked by Claude yet — run `codeloom pr --check`._";
+export const NO_PROBLEM_LINE = "_No problem statement found — add one to the PR description._";
+/** APIs and tables listed in the block before "+N more". */
+const STORY_LISTED = 40;
+
+const apiLabel = (a: SummaryStory["apis"][number]): string =>
+  a.kind === "route" ? `${String(a.method ?? "")} ${String(a.path ?? "")}`.trim() : String(a.queue ?? a.path ?? "");
+
+/** "3 existing APIs change only through ` CardService.cardsFor ` — see For reviewers". */
+function throughSharedLine(g: { via: string[]; apis: string[] }): string {
+  const n = g.apis.length;
+  return `${n === 1 ? "1 existing API changes" : `${n} existing APIs change`} only through ${g.via.map((v) => codeSpan(String(v))).join(", ")} — see For reviewers`;
+}
+
+/** Claude's notes on the story's deploy facts — per migration, per env var (in their order) — and the risks left
+ * to show on their own lines. A detected migration or env risk is the same item as the fact for its file: its note
+ * goes on that fact's line (an env risk naming some of the file's env vars goes on theirs, else on the file's first),
+ * and the risk is not listed again. One with no fact keeps its own line only when Claude noted it; Docker, CI and
+ * schema risks and Claude's own items always keep theirs. */
+export function deployNotes(st: Pick<SummaryStory, "deploy">, risks: readonly SummaryRisk[]): { migrations: string[][]; env: string[][]; others: SummaryRisk[] } {
+  const migrations = st.deploy.migrations.map((): string[] => []);
+  const env = st.deploy.env.map((): string[] => []);
+  const others: SummaryRisk[] = [];
+  for (const r of risks) {
+    const file = r.file === undefined ? undefined : String(r.file);
+    if (!r.detected || (r.kind !== "migration" && r.kind !== "env") || file === undefined) {
+      others.push(r);
+      continue;
+    }
+    let targets: string[][] = [];
+    if (r.kind === "migration") targets = st.deploy.migrations.flatMap((m, i) => (String(m) === file ? [migrations[i]!] : []));
+    else {
+      const inFile = st.deploy.env.flatMap((e, i) => (String(e.file) === file ? [{ e, i }] : []));
+      const named = inFile.filter(({ e }) => typeof r.detail === "string" && new RegExp(`(?<![A-Za-z0-9_])${String(e.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_])`).test(r.detail));
+      targets = (named.length > 0 ? named : inFile.slice(0, 1)).map(({ i }) => env[i]!);
+    }
+    if (targets.length > 0) for (const t of targets) t.push(...r.notes);
+    else if (r.notes.length > 0) others.push(r);
+  }
+  return { migrations, env, others };
+}
+
+/** Problem → What this PR does → The journey → APIs → Tables → Before deploying (0.7 §1). Without Claude, the facts:
+ * the new APIs and tables, and a line saying how to get the rest. */
+export function storyLines(st: SummaryStory, s: Pick<PrSummary, "more" | "beforeDeploying">): string[] {
+  const out: string[] = [];
+  const newApis = st.apis.filter((a) => a.isNew);
+  const newTables = st.tables.filter((t) => t.isNew);
+  // Problem.
+  out.push("**The problem**", "");
+  if (!st.checked) out.push(NOT_CHECKED_LINE);
+  else if (st.problem !== undefined && st.problem.text.length > 0) {
+    const from = st.problem.from.map((f) => escapeClaudeText(String(f.label))).join("; ");
+    out.push(`${st.problem.text.map((t) => escapeClaudeText(String(t))).join(" ")}${from ? ` _(from: ${from})_` : ""}`);
+  } else out.push(NO_PROBLEM_LINE);
+  // What this PR does.
+  out.push("", "**What this PR does**", "");
+  if (st.does !== undefined && st.does.length > 0) out.push(...st.does.map((d) => `- ${escapeClaudeText(String(d))}`));
+  else {
+    const changed = st.apis.length - newApis.length + safeCount(s.more.apis);
+    if (newApis.length > 0) out.push(`- Adds ${plural(newApis.length, "API")}`);
+    if (changed > 0) out.push(`- Changes ${plural(changed, "API")}`);
+    if (newTables.length > 0) out.push(`- Adds ${plural(newTables.length, "table")}: ${newTables.map((t) => codeSpan(String(t.name))).join(", ")}`);
+    if (newApis.length === 0 && changed === 0 && newTables.length === 0) out.push("- No new or changed API or table on the map.");
+  }
+  // The journey.
+  if (st.journey !== undefined && st.journey.length > 0) {
+    out.push("", "**The journey**", "");
+    st.journey.forEach((j, i) => {
+      const before = typeof j.before === "string" ? ` _Before this PR: ${escapeClaudeText(j.before)}_` : "";
+      out.push(`${i + 1}. ${j.auto === true ? "(on its own) " : ""}**${escapeClaudeText(String(j.who))}** ${escapeClaudeText(String(j.what))} — ${escapeClaudeText(String(j.happens))}${before}`);
+    });
+  }
+  // APIs.
+  if (st.apis.length > 0) {
+    out.push("", "**APIs**", "");
+    // existing APIs that change only through a shared function: one line per function, after the others
+    const shared = st.throughShared ?? [];
+    const quiet = new Set(shared.flatMap((g) => g.apis));
+    const listed = st.apis.filter((a) => !quiet.has(a.id));
+    const shown = listed.slice(0, STORY_LISTED).map((a) => {
+      const label = codeSpan(apiLabel(a));
+      const mark = a.isNew ? "🆕 " : "✏️ ";
+      return a.title === apiLabel(a) ? `- ${mark}${label}` : `- ${mark}${escapeClaudeText(String(a.title))} — ${label}`;
+    });
+    shown.push(...shared.map((g) => `- ✏️ ${throughSharedLine(g)}`));
+    out.push(...withMore(shown, Math.max(0, listed.length - STORY_LISTED) + safeCount(s.more.apis)));
+  }
+  // Tables.
+  if (st.tables.length > 0) {
+    const shown = st.tables.slice(0, STORY_LISTED).map((t) => `${codeSpan(String(t.name))}${t.isNew ? " (new)" : t.altered === true ? " (altered)" : ""}`);
+    const more = st.tables.length - shown.length;
+    out.push("", `**Tables:** ${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}`);
+  }
+  // Before deploying: each new migration and env var once, Claude's note on its line; then the other risks.
+  const dep: string[] = [];
+  const notes = deployNotes(st, s.beforeDeploying);
+  const noteText = (n: string[]): string => (n.length > 0 ? ` — ${claudeSays(n)}` : "");
+  if (st.deploy.migrations.length > 0) {
+    dep.push("- Run the new migrations, in this order:", ...st.deploy.migrations.slice(0, STORY_LISTED).map((m, i) => `  ${i + 1}. ${codeSpan(String(m))}${noteText(notes.migrations[i]!)}`));
+    if (st.deploy.migrations.length > STORY_LISTED) dep.push(`  - +${st.deploy.migrations.length - STORY_LISTED} more`);
+  }
+  st.deploy.env.slice(0, STORY_LISTED).forEach((e, i) => {
+    const d = typeof e.default === "string" ? ` (default ${codeSpan(e.default)})` : " (no default)";
+    dep.push(`- Set ${codeSpan(String(e.name))}${d} — read in ${codeSpan(`${String(e.file)}:${safeCount(e.line)}`)}${noteText(notes.env[i]!)}`);
+  });
+  for (const r of notes.others) {
+    if (r.detected) {
+      const word = r.kind !== undefined && Object.hasOwn(RISK_WORD, r.kind) ? RISK_WORD[r.kind] : "Check";
+      const detail = typeof r.detail === "string" && r.detail !== "" ? ` — ${escapeMarkdownInline(r.detail)}` : "";
+      dep.push(`- ${word}: ${codeSpan(String(r.file))}${detail}${r.notes.length > 0 ? ` — ${claudeSays(r.notes)}` : ""}`);
+    } else {
+      dep.push(`- Claude: ${r.file !== undefined ? `${codeSpan(r.file)} — ` : ""}${r.notes.map(escapeClaudeText).join("; ")}`);
+    }
+  }
+  if (dep.length > 0) out.push("", "**Before deploying**", "", ...dep);
+  return out;
 }

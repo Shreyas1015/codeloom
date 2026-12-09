@@ -2,13 +2,15 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useOverview, usePrSummary, useReview } from "@/api/queries";
 import { getSnapshot } from "@/api/static";
-import type { Review, ReviewJourney, ReviewNodeChange, ReviewStop, SpecState } from "@/api/types";
+import type { PrSummary, Review, ReviewJourney, ReviewNodeChange, ReviewStop, SpecState } from "@/api/types";
 import { SpecBadge } from "@/components/gallery/SpecBadge";
 import { stopLabel } from "@/components/gallery/StopRoundel";
 import { ScreenError } from "@/components/shell/StateBanner";
 import { cn } from "@/lib/utils";
+import type { ReviewTab } from "@/router";
 import { PrSummarySection } from "./PrSummary";
 import { ReviewCodePanel, type ReviewLaneStop, StopNum } from "./ReviewCodePanel";
+import { StoryPage } from "./story/StoryPage";
 
 const LANE_ORDER = ["ui", "api", "code", "db", "queue"] as const;
 const LANE_NAME: Record<string, string> = { ui: "UI", api: "API", code: "Code", db: "DB", queue: "Queue" };
@@ -63,13 +65,57 @@ function specBadgeProps(mark: ReviewJourney["spec"]): { state: SpecState; checke
   return { state: mark, checked: true };
 }
 
-/** Review ("This PR", `/review`): the start page of a snapshot — the PR summary (what it does, where it matters,
- * what it writes, before deploying, code to check; when the snapshot has one), every changed file and function, the
- * journeys they touch (or, with none named, the chains), and (once a row and a stop, or a function under Code to
- * check, are picked) that code. */
-export function ReviewScreen() {
+/** Review ("This PR", `/review`): the start page of a snapshot. With a 0.7 `story` in pr-summary.json: the four
+ * story tabs (Overview, APIs, Database, Before deploying), the older sections under "For reviewers". Without one (an
+ * older snapshot): the PR summary (what it does, where it matters, what it writes, before deploying, code to check),
+ * every changed file and function, the journeys they touch (or, with none named, the chains), and (once a row and a
+ * stop, or a function under Code to check, are picked) that code. */
+export function ReviewScreen({ tab, api }: { tab?: ReviewTab; api?: string } = {}) {
   const { data, error } = useReview();
   const summary = usePrSummary();
+  const overview = useOverview();
+  const repoPath = (repo: string) => overview.data?.repos.find((r) => r.id === repo)?.path;
+  const story = summary.data?.story;
+
+  if (data && summary.data && story && typeof story === "object" && Array.isArray(story.apis)) {
+    return (
+      <section data-testid="screen-review" className="flex min-w-0 flex-col gap-5.5">
+        <StoryPage
+          summary={{ ...summary.data, story }}
+          review={data}
+          tab={tab}
+          api={api}
+          snapshot={getSnapshot()}
+          repoPath={repoPath}
+          reviewers={<ReviewBody data={data} summary={summary.data} reviewers />}
+        />
+      </section>
+    );
+  }
+
+  return (
+    <section data-testid="screen-review" aria-labelledby="review-title" className="flex flex-col gap-5.5">
+      <h1 id="review-title" className="text-[32px] leading-[1.1] font-bold tracking-[-0.03em] text-balance">
+        What this PR touches
+      </h1>
+
+      {error ? (
+        <ScreenError error={error} fallback="Something went wrong loading this PR's review." />
+      ) : !data || summary.isPending ? (
+        <p role="status" aria-busy="true" className="text-[13px] text-muted-foreground">
+          Loading this PR's review…
+        </p>
+      ) : (
+        <ReviewBody data={data} summary={summary.data ?? null} />
+      )}
+    </section>
+  );
+}
+
+/** Everything below the old page's title: the PR summary, counts, the affected journeys (or chains) with their lanes
+ * and the code panel, and the changed files. `reviewers`: inside the 0.7 page's "For reviewers", where the story tabs
+ * already tell what the PR does, its journeys and what to do before deploying. */
+function ReviewBody({ data, summary, reviewers = false }: { data: Review; summary: PrSummary | null; reviewers?: boolean }) {
   const overview = useOverview();
   const [rowId, setRowId] = useState<string | undefined>(undefined);
   const [stopRef, setStopRef] = useState<string | undefined>(undefined);
@@ -78,15 +124,15 @@ export function ReviewScreen() {
   const [scrollTick, setScrollTick] = useState(0);
   const boardRef = useRef<HTMLDivElement>(null);
 
-  const rows = useMemo(() => (data ? reviewRows(data) : []), [data]);
+  const rows = useMemo(() => reviewRows(data), [data]);
   useEffect(() => {
     if (rowId === undefined && rows.length > 0) setRowId(rows[0]!.id);
   }, [rows, rowId]);
 
   const row = rows.find((r) => r.id === rowId);
-  const stops = useMemo(() => (data && row ? rowStops(data, row.chains) : []), [data, row]);
-  const nodeByRef = useMemo(() => new Map((data?.nodes ?? []).map((n): [string, ReviewNodeChange] => [n.ref, n])), [data]);
-  const journeyNameById = useMemo(() => new Map((data?.journeys ?? []).map((j) => [j.id, j.name])), [data]);
+  const stops = useMemo(() => (row ? rowStops(data, row.chains) : []), [data, row]);
+  const nodeByRef = useMemo(() => new Map(data.nodes.map((n): [string, ReviewNodeChange] => [n.ref, n])), [data]);
+  const journeyNameById = useMemo(() => new Map(data.journeys.map((j) => [j.id, j.name])), [data]);
   const selectedStop = stops.find((s) => s.ref === stopRef);
   const repoPath = (repo: string) => overview.data?.repos.find((r) => r.id === repo)?.path;
 
@@ -101,12 +147,13 @@ export function ReviewScreen() {
     setStopRef(ref);
     setLooseRef(undefined);
   };
-  /** Code to check → that function's diff: as the stop of the selected row (or the first row that has it), else
-   * on its own; then the board is scrolled into view. */
-  const openCode = (ref: string) => {
-    if (!data) return;
+  /** Code to check (or a journey's stop) → that code: as the stop of the row holding `chainId` (a journey's own
+   * chain), else of the selected row, else of the first row that has it, else on its own; then the board is
+   * scrolled into view. */
+  const openCode = (ref: string, chainId?: string) => {
     const has = (r: ReviewRow) => rowStops(data, r.chains).some((s) => s.ref === ref);
-    const target = row && has(row) ? row : rows.find(has);
+    const own = chainId !== undefined ? rows.find((r) => r.chains.includes(chainId) && has(r)) : undefined;
+    const target = own ?? (row && has(row) ? row : rows.find(has));
     if (target) {
       setRowId(target.id);
       setStopRef(ref);
@@ -124,60 +171,46 @@ export function ReviewScreen() {
   }, [scrollTick]);
 
   return (
-    <section data-testid="screen-review" aria-labelledby="review-title" className="flex flex-col gap-5.5">
-      <h1 id="review-title" className="text-[32px] leading-[1.1] font-bold tracking-[-0.03em] text-balance">
-        What this PR touches
-      </h1>
+    <>
+      {summary ? <PrSummarySection summary={summary} onOpenCode={openCode} variant={reviewers ? "reviewers" : "full"} /> : null}
 
-      {error ? (
-        <ScreenError error={error} fallback="Something went wrong loading this PR's review." />
-      ) : !data ? (
-        <p role="status" aria-busy="true" className="text-[13px] text-muted-foreground">
-          Loading this PR's review…
-        </p>
-      ) : (
-        <>
-          {summary.data ? <PrSummarySection summary={summary.data} onOpenCode={openCode} /> : null}
+      <CountsRow review={data} />
 
-          <CountsRow review={data} />
+      <RowsSection rows={rows} selectedId={row?.id} onSelect={selectRow} />
 
-          <RowsSection rows={rows} selectedId={row?.id} onSelect={selectRow} />
-
-          {(row || looseNode) && (
-            <div ref={boardRef} className="grid min-h-0 scroll-mt-4 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
-              {row ? <ReviewLanes stops={stops} selectedRef={selectedStop?.ref} onSelect={selectStop} /> : <div />}
-              {looseNode ? (
-                <ReviewCodePanel
-                  key={looseNode.ref}
-                  stop={{ ref: looseNode.ref, repo: looseNode.repo, lane: "code", label: looseNode.symbol, file: looseNode.file, changed: true, n: 0 }}
-                  node={looseNode}
-                  journeyId={row?.id ?? ""}
-                  journeyNameById={journeyNameById}
-                  repoPath={repoPath(looseNode.repo)}
-                  snapshot={getSnapshot()}
-                />
-              ) : selectedStop ? (
-                <ReviewCodePanel
-                  key={selectedStop.ref}
-                  stop={selectedStop}
-                  node={nodeByRef.get(selectedStop.ref)}
-                  journeyId={row!.id}
-                  journeyNameById={journeyNameById}
-                  repoPath={repoPath(selectedStop.repo)}
-                  snapshot={getSnapshot()}
-                />
-              ) : (
-                <aside aria-label="Code panel" className="rounded-xl border border-border bg-card p-4 lg:sticky lg:top-0">
-                  <p className="text-[13px] text-muted-foreground">Pick a stop to see its code.</p>
-                </aside>
-              )}
-            </div>
+      {(row || looseNode) && (
+        <div ref={boardRef} className="grid min-h-0 scroll-mt-4 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
+          {row ? <ReviewLanes stops={stops} selectedRef={selectedStop?.ref} onSelect={selectStop} /> : <div />}
+          {looseNode ? (
+            <ReviewCodePanel
+              key={looseNode.ref}
+              stop={{ ref: looseNode.ref, repo: looseNode.repo, lane: "code", label: looseNode.symbol, file: looseNode.file, changed: true, n: 0 }}
+              node={looseNode}
+              journeyId={row?.id ?? ""}
+              journeyNameById={journeyNameById}
+              repoPath={repoPath(looseNode.repo)}
+              snapshot={getSnapshot()}
+            />
+          ) : selectedStop ? (
+            <ReviewCodePanel
+              key={selectedStop.ref}
+              stop={selectedStop}
+              node={nodeByRef.get(selectedStop.ref)}
+              journeyId={row!.id}
+              journeyNameById={journeyNameById}
+              repoPath={repoPath(selectedStop.repo)}
+              snapshot={getSnapshot()}
+            />
+          ) : (
+            <aside aria-label="Code panel" className="rounded-xl border border-border bg-card p-4 lg:sticky lg:top-0">
+              <p className="text-[13px] text-muted-foreground">Pick a stop to see its code.</p>
+            </aside>
           )}
-
-          <FilesSection files={data.files} />
-        </>
+        </div>
       )}
-    </section>
+
+      <FilesSection files={data.files} />
+    </>
   );
 }
 
