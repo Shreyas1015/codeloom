@@ -35,6 +35,39 @@ function saveChecked(root: string, review: Review): SavedPrReview {
   ).review;
 }
 
+describe("buildPrSummary: journeys (0.7)", () => {
+  it("draft: the review's journeys as they are; checked: Claude's name and stop notes beside them; checkPrSummary holds both", async () => {
+    const { root, review } = await apiPr();
+    const draft = buildPrSummary(review);
+    expect(draft.journeys).toEqual(review.prJourneys);
+    expect(draft.more.journeys).toBe(0);
+    expect(checkPrSummary(JSON.parse(JSON.stringify(draft)), review).ok).toBe(true);
+
+    const packet = buildCheckPacket(root, "main", { repoId: "api" });
+    rememberPacket(root, packet);
+    const create = packet.journeys.find((j) => j.name === "Create a customer")!;
+    const checked = savePrReview(root, {
+      head: review.head, whatItDoes: "x.", journeyNames: { [create.id]: "Saves a customer" }, stopNotes: { [`${create.id}#5`]: "pings a webhook" },
+    }, { now: NOW }).review;
+    const s = buildPrSummary(review, checked);
+    const j = s.journeys!.find((x) => x.id === create.id)!;
+    expect(j.claudeName).toBe("Saves a customer");
+    expect(j.stops.filter((st) => st.claudeNote !== undefined).map((st) => [st.fn, st.claudeNote])).toEqual([["CustomerService.create", "pings a webhook"]]);
+    expect(checkPrSummary(JSON.parse(JSON.stringify(s)), review).ok).toBe(true);
+
+    // A stop that is not the review's own, or a journey it does not have, is refused.
+    const forged = JSON.parse(JSON.stringify(s)) as PrSummary;
+    forged.journeys![0]!.stops[0]!.fn = "Evil.fn";
+    expect(checkPrSummary(forged, review)).toEqual({ ok: false, why: "names" });
+    const invented = JSON.parse(JSON.stringify(s)) as PrSummary;
+    invented.journeys![0]!.id = "ch_000000000000";
+    expect(checkPrSummary(invented, review)).toEqual({ ok: false, why: "names" });
+    const wordy = JSON.parse(JSON.stringify(s)) as PrSummary;
+    wordy.journeys![0]!.stops[0]!.claudeNote = "one two three four five six seven eight nine ten eleven twelve thirteen";
+    expect(checkPrSummary(wordy, review)).toEqual({ ok: false, why: "shape" });
+  });
+});
+
 describe("buildPrSummary", () => {
   it("draft: the detected facts only, status draft, no What it does", async () => {
     const { review } = await apiPr();

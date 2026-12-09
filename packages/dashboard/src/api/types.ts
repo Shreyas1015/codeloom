@@ -140,6 +140,42 @@ export interface SummaryCode {
   notes: string[];
 }
 
+/** One numbered stop of a PR journey (0.7), in call order. `id` is "<journey id>#<n>". */
+export interface SummaryJourneyStop {
+  id: string;
+  repo: string;
+  file: string;
+  line: number;
+  /** The function, or the route's "METHOD /path", the table or the queue. */
+  fn: string;
+  /** page/call/route/handler/function/db/publish/consume, or "back" (the response going back). */
+  kind: string;
+  /** What happens here, from codeloom's facts. */
+  note: string;
+  mark: "new" | "changed" | null;
+  /** Reached only through a guessed hop. */
+  guess: boolean;
+  /** Opens this stop's code (its changed function's diff when it has one). */
+  ref: string;
+  /** In an unchanged run folded behind "N unchanged steps". */
+  folded?: true;
+  /** Stops of the chain left out before this one. */
+  skipped?: number;
+  /** Claude's note (at most 12 words). */
+  claudeNote?: string;
+}
+
+/** A journey the PR touches (0.7): an entry point and its chains as one numbered stop list. */
+export interface SummaryJourney {
+  id: string;
+  name: string;
+  isNew: boolean;
+  repoSpan: string[];
+  stops: SummaryJourneyStop[];
+  /** Claude's plain user-action name. */
+  claudeName?: string;
+}
+
 /** codeloom's detected facts about the PR, with Claude's checked review merged in when there is one. */
 export interface PrSummary {
   version: 1;
@@ -150,6 +186,8 @@ export interface PrSummary {
   checkedAt?: string;
   whatItDoes?: string;
   whereItMatters: SummaryWhere[];
+  /** 0.7: the journeys the PR touches, new first; absent in an older snapshot (Where it matters shows instead). */
+  journeys?: SummaryJourney[];
   writes: SummaryWrite[];
   /** Writes only other repos make further along the chains (another service the change calls), by repo. */
   furtherAlong?: Array<{ repo: string; names: string[] }>;
@@ -157,5 +195,107 @@ export interface PrSummary {
   beforeDeploying: SummaryRisk[];
   codeToCheck: SummaryCode[];
   notes?: string[];
-  more: { whereItMatters: number; writes: number; readsOnly: number; beforeDeploying: number; beforeDeployingAdded: number; codeToCheck: number; codeToCheckAdded: number };
+  /** `apis`: the entry points past the story's cap of 40 (the page shows "+N more"). */
+  more: { whereItMatters: number; journeys?: number; writes: number; readsOnly: number; beforeDeploying: number; beforeDeployingAdded: number; codeToCheck: number; codeToCheckAdded: number; apis?: number };
+  /** 0.7 (story design §4): the four-tab page's data — codeloom's facts merged with Claude's checked words. */
+  story?: PrStory;
+}
+
+// ---- The PR story (0.7 story design §4; the This PR page's Overview, APIs, Database, Before deploying) --------
+// Mirrored by hand from packages/cli's story builder. Every string is from the PR or from Claude: React text only.
+
+/** One place in the code a step is tied to: opens the code drawer at `line`. `ref` is the changed function's
+ * `ReviewNodeChange.ref` when it changed (its diff), else the stop's own ref. */
+export interface StoryRef {
+  repo: string;
+  file: string;
+  line: number;
+  fn: string;
+  ref: string;
+}
+
+/** One step of "What happens, step by step". `n` null = the checks every route shares, folded into one grey step. */
+export interface StoryStep {
+  n: number | null;
+  text: string;
+  /** A data chip, e.g. "total 99999 → 80000". */
+  data?: string;
+  refs: StoryRef[];
+  /** Facts: the step cites a stop this PR changed or added (shown on a changed API's steps). */
+  mark?: "new" | "changed";
+}
+
+/** One field of a table an API reads or writes. `checked` false: its name could not be checked against the
+ * table's columns (they are unknown), so the page marks it "not checked". */
+export interface StoryField {
+  name: string;
+  type?: string;
+  example?: string;
+  meaning?: string;
+  checked: boolean;
+}
+
+export interface StoryApi {
+  /** Stable slug: "put-invoices-id", "consume-invoice-paid". */
+  id: string;
+  kind: string;
+  method?: string;
+  path?: string;
+  queue?: string;
+  isNew: boolean;
+  /** Claude's title; without Claude, "METHOD path". */
+  title: string;
+  who?: string;
+  /** A changed (not new) API: what this PR changes here, in Claude's plain words. */
+  changed?: string;
+  example?: { request: string; note?: string };
+  steps: StoryStep[];
+  /** `described`: Claude wrote this table's fields for this API (the rest are the facts it touches). */
+  db: Array<{ table: string; op: string; fields: StoryField[]; described?: true }>;
+  reply?: { example?: string; text?: string };
+  errors: Array<{ code: string; meaning: string }>;
+}
+
+export interface StoryTable {
+  name: string;
+  isNew: boolean;
+  /** The PR adds columns to it (an existing table). */
+  altered?: true;
+  about?: string;
+  file?: string;
+  line?: number;
+  /** Api ids. */
+  usedBy: string[];
+  /** null = unknown (never guessed); [] = known to have none. */
+  columns: Array<{ name: string; type?: string; generated?: boolean; meaning?: string }> | null;
+}
+
+export interface StoryJourneyStep {
+  who: string;
+  what: string;
+  happens: string;
+  before?: string;
+  /** Api ids this step calls ("How it works"). */
+  apis: string[];
+  /** Done by the server on its own (a consumer, a timer): drawn with a hollow dashed roundel. */
+  auto?: boolean;
+}
+
+export interface PrStory {
+  /** Claude's words are in (saved for this head); false = codeloom's facts only. */
+  checked: boolean;
+  /** The PR's title (GitHub's, else the branch's first commit subject). */
+  title?: string;
+  /** The PR's number, when known. */
+  number?: number;
+  problem?: { text: string[]; from: Array<{ id: string; label: string }> };
+  does?: string[];
+  journey?: StoryJourneyStep[];
+  groups: Array<{ name: string; note?: string; apis: string[] }>;
+  apis: StoryApi[];
+  tables: StoryTable[];
+  deploy: { migrations: string[]; env: Array<{ name: string; default?: string; file: string; line: number }> };
+  unitTip?: string;
+  /** Existing APIs that change only through functions shared by 3 or more APIs (`via`): listed last, folded. */
+  throughShared?: Array<{ via: string[]; apis: string[] }>;
 }

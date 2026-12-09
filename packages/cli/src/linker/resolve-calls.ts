@@ -312,12 +312,33 @@ export function isTestFile(file: string): boolean {
 
 /** Repo-wide fallback for member calls: a method/object-method named exactly `method` on exactly one
  * class/object anywhere in the repo (test files excluded). More than one candidate (or zero), or a
- * built-in method name, means no guess is made. */
-function guessUniqueMethod(ctx: Ctx, site: CallSite, method: string): ResolvedCall | null {
+ * built-in method name, means no guess is made. A class method is guessed only with a second signal
+ * (0.7 spec §4) — see hasGuessSignal: the method name alone (`request.params()` onto some class's `params`)
+ * is not enough. `receiver`: the name the call is made on (`svc` in `svc.m()`, the field in `this.svc.m()`). */
+function guessUniqueMethod(ctx: Ctx, file: string, site: CallSite, method: string, receiver?: string): ResolvedCall | null {
   if (BUILTIN_METHOD_NAMES.has(method)) return null;
   const hit = ctx.methods.get(method);
   if (!hit) return null;
+  if (!hasGuessSignal(ctx, file, hit, receiver)) return null;
   return { site, target: { repo: ctx.repo, file: hit.file, symbol: hit.symbol }, confidence: "guess", via: "unique-method" };
+}
+
+/** Is a unique-method guess from `file` onto `hit` backed by more than the method's name? Always for an
+ * object-literal method (unchanged); for a class method only when the class is in the caller's own file, the
+ * caller's file imports the class or its file (a type-only import counts), the receiver is named like the
+ * class (`customerService` / `_customerService` for CustomerService), or the receiver is itself imported from
+ * a repo path codeloom cannot place (it may well be that class). */
+function hasGuessSignal(ctx: Ctx, file: string, hit: { file: string; symbol: string }, receiver: string | undefined): boolean {
+  const kind = ctx.index.get(hit.file)?.symbols.find((s) => s.name === hit.symbol)?.kind;
+  if (kind !== "method" || hit.file === file) return true;
+  const cls = hit.symbol.slice(0, hit.symbol.lastIndexOf("."));
+  if (receiver !== undefined && receiver.replace(/^[_$]+/, "").toLowerCase() === cls.toLowerCase()) return true;
+  const imports = ctx.index.get(file)?.imports ?? [];
+  return imports.some((i) => {
+    if (i.kind === "named" ? i.imported === cls : i.local === cls) return true;
+    const target = resolveImport(file, i.from, ctx.files, ctx.aliases);
+    return target === hit.file || (target === null && receiver !== undefined && i.local === receiver);
+  });
 }
 
 function exact(ctx: Ctx, site: CallSite, hit: ExportHit, via: ResolvedCall["via"]): ResolvedCall {
@@ -467,7 +488,7 @@ function resolveMember(ctx: Ctx, file: string, site: CallSite, callee: Extract<C
   // `Promise.all()`, `JSON.parse()`, `window.open()`: a global object the file does not declare or import (v0.2a §4).
   if (callee.recvType === undefined && GLOBAL_OBJECTS.has(callee.object)
     && !fi.imports.some((i) => i.local === callee.object) && !fi.symbols.some((s) => s.name === callee.object)) return null;
-  return guessUniqueMethod(ctx, site, callee.prop);
+  return guessUniqueMethod(ctx, file, site, callee.prop, callee.object);
 }
 
 /** Built-in classes a field type / `new X()` may name without importing them. */
@@ -544,7 +565,7 @@ function resolveNewMember(ctx: Ctx, file: string, site: CallSite, callee: Extrac
   if (hit) return exact(ctx, site, hit, "new");
   // `new Client().findOne()` on a library / built-in class: a same-named repo method is a false link.
   if (isExternalType(ctx, file, callee.className)) return null;
-  return guessUniqueMethod(ctx, site, callee.prop);
+  return guessUniqueMethod(ctx, file, site, callee.prop, callee.className);
 }
 
 function resolveThis(ctx: Ctx, file: string, site: CallSite, callee: Extract<Callee, { kind: "this" }>): ResolvedCall | null {
@@ -560,7 +581,7 @@ function resolveThis(ctx: Ctx, file: string, site: CallSite, callee: Extract<Cal
       if (hit) return exact(ctx, site, hit, "this");
     }
   }
-  return guessUniqueMethod(ctx, site, callee.prop);
+  return guessUniqueMethod(ctx, file, site, callee.prop);
 }
 
 function resolveThisField(ctx: Ctx, file: string, site: CallSite, callee: Extract<Callee, { kind: "this-field" }>): ResolvedCall | null {
@@ -580,7 +601,7 @@ function resolveThisField(ctx: Ctx, file: string, site: CallSite, callee: Extrac
       if (isExternalType(ctx, file, field.typeName)) return null;
     }
   }
-  return guessUniqueMethod(ctx, site, callee.prop);
+  return guessUniqueMethod(ctx, file, site, callee.prop, callee.field);
 }
 
 

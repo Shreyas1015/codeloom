@@ -227,7 +227,7 @@ describe("unique-method guess fallback and object-literal services", () => {
       "services/weird-service.ts": `export class WeirdService { uniqueOp() { return 1; } }`,
       "controllers/unknown.ts": `
         export class UnknownController {
-          run(svc: any) { return svc.uniqueOp(); }
+          run(weirdService: any) { return weirdService.uniqueOp(); }
         }
       `,
     });
@@ -237,6 +237,42 @@ describe("unique-method guess fallback and object-literal services", () => {
       confidence: "guess",
       via: "unique-method",
     });
+  });
+
+  it("0.7 §4: no name-only guess onto a class the caller never imports (`request.params()` onto Schedule.params)", () => {
+    const resolver = resolverOf({
+      "services/invoice-schedule.ts": `export class InvoiceSchedule { private static async params() { return {}; } static async run() { return this.params(); } }`,
+      "controllers/webhooks.ts": `
+        import type { HttpContext } from "@adonisjs/core/http";
+        export class WebhooksController {
+          async handle(request: HttpContext["request"]) { return request.params(); }
+          async other(svc: any) { return svc.params(); }
+        }
+      `,
+    });
+    expect(siteAt(resolver, "controllers/webhooks.ts", "WebhooksController.handle")).toBeNull();
+    expect(siteAt(resolver, "controllers/webhooks.ts", "WebhooksController.other")).toBeNull();
+    // The class's own `this.params()` is still exact.
+    expect(siteAt(resolver, "services/invoice-schedule.ts", "InvoiceSchedule.run")).toMatchObject({ target: { symbol: "InvoiceSchedule.params" }, confidence: "exact" });
+  });
+
+  it("0.7 §4: still guesses onto a class with a second signal: an import of it or its file, or a receiver named like it", () => {
+    const schedule = `export class InvoiceSchedule { static async reminderSettings() { return {}; } }`;
+    const viaType = resolverOf({
+      "services/invoice-schedule.ts": schedule,
+      "controllers/a.ts": `import type { InvoiceSchedule } from "../services/invoice-schedule";\nexport function a(svc: any) { return svc.reminderSettings(); }`,
+    });
+    expect(siteAt(viaType, "controllers/a.ts", "a")).toMatchObject({ target: { symbol: "InvoiceSchedule.reminderSettings" }, confidence: "guess", via: "unique-method" });
+    const viaFile = resolverOf({
+      "services/invoice-schedule.ts": `${schedule}\nexport const DEFAULTS = {};`,
+      "controllers/b.ts": `import { DEFAULTS } from "../services/invoice-schedule";\nexport function b(svc: any) { return svc.reminderSettings(DEFAULTS); }`,
+    });
+    expect(siteAt(viaFile, "controllers/b.ts", "b")).toMatchObject({ target: { symbol: "InvoiceSchedule.reminderSettings" }, confidence: "guess" });
+    const viaName = resolverOf({
+      "services/invoice-schedule.ts": schedule,
+      "controllers/c.ts": `export class C { constructor(private _invoiceSchedule) {} c() { return this._invoiceSchedule.reminderSettings(); } }`,
+    });
+    expect(siteAt(viaName, "controllers/c.ts", "C.c")).toMatchObject({ target: { symbol: "InvoiceSchedule.reminderSettings" }, confidence: "guess" });
   });
 
   it("does not guess for a chained receiver (a.b.c()), only for a simple identifier receiver", () => {
@@ -730,7 +766,7 @@ describe("no unique-method guess onto an external type (Task 12 review fix 5)", 
   it("still guesses when the field has no usable type", () => {
     const resolver = resolverOf({
       "repos/users.ts": USERS_REPO,
-      "svc.ts": `export class C { constructor(private repo) {} run() { return this.repo.findActiveUser(1); } }`,
+      "svc.ts": `export class C { constructor(private usersRepo) {} run() { return this.usersRepo.findActiveUser(1); } }`,
     });
     expect(siteAt(resolver, "svc.ts", "C.run")).toMatchObject({ target: { symbol: "UsersRepo.findActiveUser" }, confidence: "guess" });
   });
@@ -741,7 +777,7 @@ describe("no unique-method guess onto an external type (Task 12 review fix 5)", 
       "repos/base.ts": `export class BaseRepo {}`,
       "svc.ts": `
         import { BaseRepo } from "./repos/base.js";
-        export class C { constructor(private repo: BaseRepo) {} run() { return this.repo.findActiveUser(1); } }
+        export class C { constructor(private usersRepo: BaseRepo) {} run() { return this.usersRepo.findActiveUser(1); } }
       `,
     });
     expect(siteAt(resolver, "svc.ts", "C.run")).toMatchObject({ target: { symbol: "UsersRepo.findActiveUser" }, confidence: "guess" });
@@ -945,7 +981,7 @@ describe("H4: no guesses from built-in method names or test files", () => {
         export function fromParam(q: Queue) { return q.issueInvoice(1); }
         export function fromArrayParam(ids: number[]) { return ids.issueInvoice(1); }
         export function fromStringParam(s: string) { return s.issueInvoice(1); }
-        export function stillGuesses(svc: any) { return svc.issueInvoice(1); }
+        export function stillGuesses(invoiceService: any) { return invoiceService.issueInvoice(1); }
       `,
     });
     const at = (s: string) => siteAt(resolver, "src/controllers/invoices.ts", s);
@@ -961,7 +997,7 @@ describe("H4: no guesses from built-in method names or test files", () => {
       "src/services/base.ts": `export class BaseService {}`,
       "src/controllers/invoices.ts": `
         import { BaseService } from "../services/base.js";
-        export function run(svc: BaseService) { return svc.issueInvoice(1); }
+        export function run(invoiceService: BaseService) { return invoiceService.issueInvoice(1); }
       `,
     });
     expect(siteAt(resolver, "src/controllers/invoices.ts", "run")).toMatchObject({ confidence: "guess" });
@@ -986,7 +1022,7 @@ describe("H4: no guesses from built-in method names or test files", () => {
     const resolver = resolverOf({
       "src/services/invoice-service.ts": `export class InvoiceService { issueInvoice(id: number) { return id; } }`,
       "src/__mocks__/invoice-service.ts": `export class InvoiceService { issueInvoice(id: number) { return 0; } }`,
-      "src/controllers/invoices.ts": `export function run(svc: any) { return svc.issueInvoice(1); }`,
+      "src/controllers/invoices.ts": `export function run(invoiceService: any) { return invoiceService.issueInvoice(1); }`,
     });
     expect(siteAt(resolver, "src/controllers/invoices.ts", "run")).toMatchObject({ target: { file: "src/services/invoice-service.ts" } });
   });
@@ -1075,7 +1111,9 @@ export const sendReceipt = async (ctx: HttpContextContract) => {
   });
 
   it("still guesses when the parameter's type is the repo's own or unknown", () => {
-    for (const [sig, imp] of [["{ response }: Ctx", "interface Ctx { response: any }"], ["{ response }", ""]]) {
+    // (0.7 §4: a class method is guessed only with a second signal — here the caller imports the class.)
+    const signal = `import type InvoicesController from "./InvoicesController";`;
+    for (const [sig, imp] of [["{ response }: Ctx", `${signal}\ninterface Ctx { response: any }`], ["{ response }", signal]]) {
       const resolver = resolverOf(files(sig!, imp!));
       expect(siteAt(resolver, "app/Controllers/Http/OrdersController.ts", "OrdersController.index")).toMatchObject({
         target: { symbol: "InvoicesController.status" }, confidence: "guess",

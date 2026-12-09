@@ -216,6 +216,21 @@ export interface ImpactOptions {
   /** Internal only (review/build.ts `--repo`): diff only these repo ids; every other repo is read as it is
    * checked out, never diffed — even a second checkout of the same repo, where the range would resolve. */
   repos?: readonly string[];
+  /** Internal only (review/build.ts, 0.7 spec §4): a stop reached only through a guessed hop (a guess anywhere on
+   * its way from the chain's entry) never makes its chain touched — a name-only guess onto a changed function
+   * must not make an unrelated entry point look changed. */
+  exactOnly?: boolean;
+}
+
+/** Per stop of a chain: reached from the entry with no guessed hop on the way (its own hop included). A stop
+ * with no `from` (chains.json written before it existed) is taken as reached from the stop before it. */
+export function reachedWithoutGuess(stops: readonly Pick<ChainStop, "hop" | "from">[]): boolean[] {
+  const out: boolean[] = [];
+  stops.forEach((s, i) => {
+    const prev = s.from ?? (i > 0 ? i - 1 : undefined);
+    out.push(s.hop.confidence !== "guess" && (prev === undefined || out[prev] === true));
+  });
+  return out;
 }
 
 /** Changed lines → graph nodes, chains, journeys, tables and queues. Lines are normally compared in the
@@ -323,7 +338,9 @@ export function impactOfDiff(start: string, range?: string, opts: ImpactOptions 
   const tables = new Set<string>();
   const queues = new Set<string>();
   for (const chain of state.chains) {
-    const touched = chain.stops.some((s) => {
+    const sure = opts.exactOnly ? reachedWithoutGuess(chain.stops) : undefined;
+    const touched = chain.stops.some((s, i) => {
+      if (sure !== undefined && !sure[i]) return false;
       const change = changesByRepo.get(s.repo)?.get(s.file);
       return change !== undefined && stopTouched(s, change, extentsFor(s.repo, s.file));
     });

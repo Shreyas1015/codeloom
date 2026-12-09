@@ -6,6 +6,7 @@ import { buildReview } from "../review/build.js";
 import { renderReviewDraft, renderReviewMarkdown } from "../review/markdown.js";
 import { type CheckPacket, packetForReview, packetText } from "../review/packet.js";
 import { loadPrReview, rememberPacket, type SavedPrReview } from "../review/saved.js";
+import { readBodyFile } from "../review/pr-info.js";
 import type { Review } from "../review/types.js";
 import { loadWorkspace } from "../workspace/repos.js";
 
@@ -18,6 +19,8 @@ export interface ReviewOptions {
   link?: string;
   /** `--repo <id>`: diff only this repo (a folder of separate repos); see review/build.ts pickTarget. */
   repo?: string;
+  /** `--body-file <f>`: the PR description, a source Claude may quote (0.7 story). */
+  bodyFile?: string;
 }
 
 /** --format: "markdown" (default), "full" or "json"; anything else is a usage error (exit 2). */
@@ -27,7 +30,10 @@ export function parseReviewFormat(raw: string | undefined): ReviewFormat {
   throw dataError(`--format must be "markdown", "full" or "json", got "${raw}".`);
 }
 
-const repoOpts = (opts: ReviewOptions): { repoId?: string } => (opts.repo !== undefined ? { repoId: opts.repo } : {});
+const repoOpts = (opts: ReviewOptions): { repoId?: string; prBody?: string } => ({
+  ...(opts.repo !== undefined ? { repoId: opts.repo } : {}),
+  ...(opts.bodyFile !== undefined ? { prBody: readBodyFile(opts.bodyFile) } : {}),
+});
 
 /** `codeloom review --base <ref> [--repo <id>]`: the PR block for `merge-base(<ref>, HEAD)..HEAD`. The
  * default is the 0.5 draft (what it writes, where it matters, risks, code to check, the changed path) — or,
@@ -46,8 +52,9 @@ export function runReview(start: string, opts: ReviewOptions, warn: (line: strin
 
 /** The interactive question; the default answer is no. */
 export const CHECK_PR_QUESTION = "Let Claude check this PR now? (uses your Claude Code)";
-/** The only tool the headless check may call: the packet is inlined in the prompt, so it needs nothing else. */
-export const CHECK_PR_ALLOWED_TOOLS = ["mcp__codeloom__save_pr_review"];
+/** The only tools the headless check may call: the packet is inlined in the prompt; pr_api and pr_table (read only)
+ * give each API's code and each table's columns for the story; save_pr_review saves it. */
+export const CHECK_PR_ALLOWED_TOOLS = ["mcp__codeloom__pr_api", "mcp__codeloom__pr_table", "mcp__codeloom__save_pr_review"];
 
 export interface ReviewRunOptions extends ReviewOptions {
   /** `--packet`: print the check packet (JSON) instead of the block. */
@@ -124,7 +131,7 @@ export function notSavedLine(result: { exitCode?: number; output?: string }): st
 /** The check packet for `review`, kept for save_pr_review. */
 function packetFor(start: string, review: Review): CheckPacket {
   const packet = packetForReview(start, review);
-  rememberPacket(start, packet);
+  rememberPacket(start, packet, review);
   return packet;
 }
 

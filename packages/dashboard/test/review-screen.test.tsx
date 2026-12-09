@@ -6,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { detectSnapshot } from "@/api/static";
-import type { Overview, PrSummary, Review, ReviewNodeChange } from "@/api/types";
+import type { Overview, PrSummary, Review, ReviewNodeChange, SummaryJourney, SummaryJourneyStop } from "@/api/types";
 import { createAppRouter } from "@/router";
 
 function json(body: unknown, status = 200) {
@@ -515,6 +515,115 @@ describe("Review screen", () => {
       expect(summary.querySelector("a")).toBeNull();
       expect(summary.querySelector("strong")).toBeNull();
       expect(summary.textContent).toContain('<img src=x onerror="alert(1)"> **bold** [link](javascript:alert(1))');
+    });
+
+    describe("journeys (0.7)", () => {
+      const st = (j: string, n: number, p: Partial<SummaryJourneyStop>): SummaryJourneyStop => ({
+        id: `${j}#${n}`, repo: "api", file: "app/x.ts", line: n, fn: `Step${n}`, kind: "function", note: "runs here", mark: null, guess: false, ref: `api::x${n}`, ...p,
+      });
+      const NEW_J: SummaryJourney = {
+        id: "ch_000000000001", name: "POST /api/invoices", isNew: true, repoSpan: ["api"],
+        stops: [
+          st("ch_000000000001", 1, { fn: "POST /api/invoices", kind: "route", file: "start/routes.ts", line: 9, mark: "new", note: "POST /api/invoices goes to InvoicesController.store" }),
+          st("ch_000000000001", 2, { fn: "InvoicesController.store", kind: "handler", mark: "new", note: "writes invoices (insert)" }),
+        ],
+      };
+      const CHANGED_J: SummaryJourney = {
+        id: "ch_000000000002", name: "/customers/new", isNew: false, repoSpan: ["web", "api"], claudeName: "Saves a customer",
+        stops: [
+          st("ch_000000000002", 1, { repo: "web", fn: "NewCustomerPage", kind: "page", file: "app/customers/new/page.tsx", line: 1, note: "opens /customers/new" }),
+          st("ch_000000000002", 2, { repo: "web", fn: "useCreateCustomer", folded: true }),
+          st("ch_000000000002", 3, { fn: "POST /api/customers", folded: true }),
+          st("ch_000000000002", 4, { fn: "CustomersController.store", folded: true, skipped: 2 }),
+          st("ch_000000000002", 5, { fn: "CustomerService.create", file: "app/services/customer_service.ts", line: 22, mark: "changed", ref: CREATE_REF, note: "writes customers (insert)", claudeNote: "checks the GST number first", guess: true }),
+          st("ch_000000000002", 6, { fn: "customers", kind: "db", note: "writes customers (insert)" }),
+        ],
+      };
+      const WITH_JOURNEYS: PrSummary = { ...CHECKED, journeys: [NEW_J, CHANGED_J], more: { ...NO_MORE, journeys: 3 } };
+
+      it("New journeys, then Changed journeys, in place of Where it matters; +N more", async () => {
+        await enterSnapshot({ summary: WITH_JOURNEYS });
+        renderAt("/review");
+        const summary = await screen.findByRole("region", { name: "What this PR does" });
+        expect(within(summary).queryByRole("list", { name: "Where it matters" })).toBeNull();
+        const fresh = within(summary).getByRole("list", { name: "New journeys" });
+        const changed = within(summary).getByRole("list", { name: "Changed journeys" });
+        expect(fresh.compareDocumentPosition(changed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(within(fresh).getByRole("heading", { level: 4 })).toHaveTextContent("POST /api/invoices");
+        const stops = within(fresh).getByRole("list", { name: "Stops of POST /api/invoices" });
+        expect(within(stops).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
+          "Stop 1: POST /api/invoices (new)", "Stop 2: InvoicesController.store (new)",
+        ]);
+        expect(stops).toHaveTextContent("start/routes.ts:9");
+        expect(stops).toHaveTextContent("POST /api/invoices goes to InvoicesController.store");
+        // one repo: no repo tag
+        expect(stops).not.toHaveTextContent("api start/routes.ts");
+        expect(summary).toHaveTextContent("+3 more journeys");
+      });
+
+      it("Claude's name and notes are marked as Claude's; several repos get a repo tag; a guess is marked", async () => {
+        await enterSnapshot({ summary: WITH_JOURNEYS });
+        renderAt("/review");
+        const summary = await screen.findByRole("region", { name: "What this PR does" });
+        const changed = within(summary).getByRole("list", { name: "Changed journeys" });
+        expect(within(changed).getByRole("heading", { level: 4 })).toHaveTextContent("Saves a customer");
+        expect(changed).toHaveTextContent("named by Claude·/customers/new");
+        const stops = within(changed).getByRole("list", { name: "Stops of Saves a customer" });
+        expect(stops).toHaveTextContent("webapp/customers/new/page.tsx:1");
+        const svc = within(stops).getByRole("button", { name: "Stop 5: CustomerService.create (changed) (guess)" });
+        expect(svc).toHaveTextContent("Claude: checks the GST number first");
+        expect(svc).toHaveTextContent("guess");
+      });
+
+      it("an unchanged run folds behind N unchanged steps and expands", async () => {
+        await enterSnapshot({ summary: WITH_JOURNEYS });
+        renderAt("/review");
+        const summary = await screen.findByRole("region", { name: "What this PR does" });
+        const stops = within(summary).getByRole("list", { name: "Stops of Saves a customer" });
+        expect(within(stops).queryByRole("button", { name: /^Stop 3:/ })).toBeNull();
+        const fold = within(stops).getByRole("button", { name: /5 unchanged steps/ });
+        expect(fold).toHaveTextContent("(2–4)");
+        await userEvent.click(fold);
+        expect(within(stops).getByRole("button", { name: "Stop 3: POST /api/customers" })).toBeInTheDocument();
+        expect(stops).toHaveTextContent("2 steps not shown");
+        expect(within(stops).queryByRole("button", { name: /unchanged steps/ })).toBeNull();
+      });
+
+      it("clicking a stop opens its function's diff in the code panel", async () => {
+        await enterSnapshot({ review: WITH_GST, summary: WITH_JOURNEYS });
+        renderAt("/review");
+        const summary = await screen.findByRole("region", { name: "What this PR does" });
+        await userEvent.click(within(summary).getByRole("button", { name: /^Stop 5: CustomerService\.create/ }));
+        const panel = await screen.findByRole("complementary", { name: "Code panel" });
+        expect(within(panel).getByRole("tab", { name: "Change", selected: true })).toBeInTheDocument();
+        expect(within(panel).getAllByRole("insertion")).toHaveLength(4);
+      });
+
+      it("a stop opens on its own journey's chain when the page lists several that reach it", async () => {
+        // Two unnamed chains reach CustomerService.create; the journey is the second one's.
+        const TWO: Review = {
+          ...WITH_GST, journeys: [], chains: ["ch_000000000001", "ch_000000000002"],
+          chainStops: { ch_000000000001: REVIEW.chainStops.ch_create!, ch_000000000002: REVIEW.chainStops.ch_create! },
+          chainNames: { ch_000000000001: "GET /api/first", ch_000000000002: "POST /api/second" },
+        };
+        await enterSnapshot({ review: TWO, summary: WITH_JOURNEYS });
+        renderAt("/review");
+        const summary = await screen.findByRole("region", { name: "What this PR does" });
+        await screen.findByRole("list", { name: "Chains affected" });
+        expect(screen.getByRole("button", { name: /^GET \/api\/first/ })).toHaveAttribute("aria-pressed", "true");
+        await userEvent.click(within(summary).getByRole("button", { name: /^Stop 5: CustomerService\.create/ }));
+        expect(screen.getByRole("button", { name: /^POST \/api\/second/ })).toHaveAttribute("aria-pressed", "true");
+        expect(await screen.findByRole("complementary", { name: "Code panel" })).toBeInTheDocument();
+      });
+
+      it("renders journey text as text", async () => {
+        const evil = '<img src=x onerror="alert(1)"> **bold**';
+        await enterSnapshot({ summary: { ...WITH_JOURNEYS, journeys: [{ ...NEW_J, claudeName: evil, stops: NEW_J.stops.map((x) => ({ ...x, claudeNote: evil, fn: evil })) }] } });
+        renderAt("/review");
+        const summary = await screen.findByRole("region", { name: "What this PR does" });
+        expect(summary.querySelector("img")).toBeNull();
+        expect(summary.textContent).toContain(evil);
+      });
     });
 
     it("no pr-summary.json (an older snapshot): no summary, the screen works as before", async () => {

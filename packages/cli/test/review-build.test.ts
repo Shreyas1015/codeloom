@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runIndex } from "../src/commands/index-cmd.js";
@@ -515,5 +515,47 @@ describe("buildReview — v0.5 acceptance fix: test files are not Code to check"
 
     const packet = packetForReview(root, review);
     expect(packet.facts.functions).not.toContain("rowsOf");
+  });
+});
+
+describe("buildReview — 0.7 §4: a guessed hop never makes an entry point a changed one", () => {
+  // On main, CustomerService.find calls a method on an untyped receiver that matches nothing yet. The PR adds a
+  // new class with a method of that name: the linker may guess the hop (the receiver is named like the class),
+  // but GET /api/customers/:id must not count as reaching the new code through that guess.
+  const FIND_OLD = "  async find(id: number) {\n    return Customer.findOrFail(id);\n  }";
+  const FIND_WITH_CALL = "  async find(id: number, invoiceSchedule: any = null) {\n    if (invoiceSchedule) await invoiceSchedule.reminderSettings();\n    return Customer.findOrFail(id);\n  }";
+  const SCHEDULE = [
+    'import db from "@adonisjs/lucid/services/db";',
+    "",
+    "export class InvoiceSchedule {",
+    "  static async reminderSettings() {",
+    '    return db.from("invoice_settings").first();',
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+
+  it("keeps the route out of Where it matters, the diagram and the journeys, and marks no stop changed through the guess", async () => {
+    const root = await setUp();
+    commitChange(root, "api/app/services/customer_service.ts", (t) => t.replace(FIND_OLD, FIND_WITH_CALL), "find takes a schedule");
+    git(root, ["checkout", "-q", "-b", "feature"]);
+    writeFileSync(join(root, "api/app/services/invoice_schedule.ts"), SCHEDULE);
+    git(root, ["add", "-A"]);
+    git(root, ["commit", "-q", "-m", "invoice reminder settings"]);
+    await runIndex(root);
+
+    // The guess is in the map (the hop is real data, just not trusted)…
+    const chains = JSON.parse(readFileSync(join(root, ".codeloom/chains.json"), "utf8")) as { chains: Array<{ name: string; stops: Array<{ symbol: string; hop: { confidence: string } }> }> };
+    const show = chains.chains.find((c) => c.name.includes("GET /api/customers/:id"))!;
+    expect(show.stops.find((s) => s.symbol === "InvoiceSchedule.reminderSettings")?.hop.confidence).toBe("guess");
+
+    // …but the review does not let it make the route a changed entry point.
+    const review = buildReview(root, "main");
+    expect(review.nodes.map((n) => n.symbol)).toContain("InvoiceSchedule.reminderSettings");
+    expect(review.entries.map((e) => e.label).join("\n")).not.toContain("/customers/:id");
+    expect(review.chains).toEqual([]);
+    expect(Object.values(review.chainNames).join("\n")).not.toContain("GET /api/customers/:id");
+    for (const stops of Object.values(review.chainStops)) expect(stops.filter((s) => s.changed && s.label.includes("InvoiceSchedule"))).toEqual([]);
+    expect(review.writes).not.toContain("invoice_settings");
   });
 });

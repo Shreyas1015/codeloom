@@ -1,9 +1,14 @@
 import ts from "typescript";
 import type { DbOp, ModelDef, TableDef } from "../store/schemas.js";
+import {
+  chainColumns, createdColumns, drizzleColumns, lucidSnake, prismaKeys, rowKeys, stringArgsOf, drizzleEnums, inDownMigration, knexBody, looksLikeDdl, lucidColumns, mongooseColumns, parseDdl,
+  prismaColumns, prismaNames, sqlConsts, sqlTextOf, sqlTextOfNode, type SqlText, typeormColumns,
+} from "./db-columns.js";
 import { commonJsExportName, enclosingSymbol, lastName, lineOf, prop, rootName, snakePlural, stringValue, walk } from "./ast.js";
 import type { AdapterContext, DbAccessDraft, EndpointsPart, ParsedFile } from "./types.js";
 
-type DbPart = Pick<EndpointsPart, "dbAccess" | "tables" | "models">;
+type DbPart = Pick<EndpointsPart, "dbAccess" | "tables" | "models" | "tableChanges" | "modelColumns">;
+const emptyDb = (): DbPart => ({ dbAccess: [], tables: [], models: [], tableChanges: [], modelColumns: [] });
 
 const DB_DEPS = ["@adonisjs/lucid", "knex", "mongoose", "@prisma/client", "drizzle-orm", "typeorm", "@nestjs/typeorm", "pg", "mysql2", "better-sqlite3", "postgres", "sqlite3"];
 const QB_ROOTS = /^(db|knex|trx|database|Database|connection|query|qb|sql|tx)$/;
@@ -52,6 +57,12 @@ const PARAM_PROP_MODS = new Set<ts.SyntaxKind>([
 export function qbTable(arg: string): string | undefined {
   const name = arg.trim().split(/\s+as\s+/i)[0]!.trim().replace(/["`[\]]/g, "");
   return /^[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)?$/.test(name) ? name : undefined;
+}
+
+/** The alias of a query-builder table argument (`"customers as c"` -> "c"), if any. */
+function qbAlias(arg: string): string | undefined {
+  const a = arg.trim().split(/\s+as\s+/i)[1]?.trim();
+  return a && /^[A-Za-z_][\w$]*$/.test(a) ? a : undefined;
 }
 
 /** Index just past the ")" matching the "(" at `open` (quotes skipped); text.length when unbalanced. */
@@ -151,6 +162,59 @@ function blankSqlStrings(text: string): string {
       i = j;
     } else {
       out += ch;
+    }
+  }
+  return out;
+}
+
+/** 0.7 §2b: the columns raw SQL names for `table` in its simple forms — `INSERT INTO t (a, b)`, `UPDATE t SET a = …`,
+ * and (when it is the statement's only table) `SELECT a, b FROM t`; `*` and expressions are skipped. */
+export function sqlAccessColumns(text: string, table: string, op: DbOp, onlyTable: boolean): string[] {
+  text = blankSqlStrings(stripSqlComments(text));
+  const ident = `([\\w."\`\\[\\]]+)`;
+  const same = (raw: string) => raw.replace(/["`[\]]/g, "").split(".").pop()!.toLowerCase() === table;
+  const bare = (ref: string): string | undefined => {
+    const name = ref.trim().split(/\s+as\s+/i)[0]!.trim().split(/\s+/)[0]!.replace(/["`[\]]/g, "").split(".").pop()!;
+    return /^[A-Za-z_][\w$]*$/.test(name) && ref.trim().split(/\s+as\s+/i)[0]!.trim().split(/\s+/).length === 1 ? name : undefined;
+  };
+  const out: string[] = [];
+  const add = (c: string | undefined) => {
+    if (c !== undefined && !out.includes(c)) out.push(c);
+  };
+  if (op === "insert") {
+    for (const m of text.matchAll(new RegExp(`insert\\s+into\\s+${ident}\\s*\\(([^()]*)\\)`, "gi"))) {
+      if (same(m[1]!)) m[2]!.split(",").forEach((c) => add(bare(c)));
+    }
+  } else if (op === "update") {
+    for (const m of text.matchAll(new RegExp(`(?:^|;)\\s*update\\s+${ident}\\s+set\\s+`, "gi"))) {
+      if (!same(m[1]!)) continue;
+      const rest = text.slice(m.index + m[0].length);
+      const end = rest.search(/\b(where|from|returning)\b|;/i);
+      let depth = 0;
+      let item = "";
+      for (const ch of (end < 0 ? rest : rest.slice(0, end)) + ",") {
+        if (ch === "(") depth++;
+        if (ch === ")") depth--;
+        if (ch === "," && depth === 0) {
+          const target = item.split("=")[0]!;
+          if (item.includes("=") && !target.includes("(")) add(bare(target));
+          item = "";
+        } else item += ch;
+      }
+    }
+  } else if (op === "read" && onlyTable && !/\bjoin\b/i.test(text)) {
+    const m = text.match(new RegExp(`^\\s*select\\s+(?:distinct\\s+)?([\\s\\S]*?)\\s+from\\s+${ident}`, "i"));
+    if (m && same(m[2]!) && !/\(\s*select\b/i.test(text)) {
+      let depth = 0;
+      let item = "";
+      for (const ch of m[1]! + ",") {
+        if (ch === "(") depth++;
+        if (ch === ")") depth--;
+        if (ch === "," && depth === 0) {
+          if (!/[()*+\-/|']/.test(item)) add(bare(item));
+          item = "";
+        } else item += ch;
+      }
     }
   }
   return out;
@@ -431,14 +495,15 @@ function assignedName(node: ts.Node): string | undefined {
  * The collection is the literal 3rd argument, else the schema's literal `collection` option, else
  * mongoose's rule on a literal Name; `table` is undefined when none of those can be read, so no table
  * is ever invented from a variable or class name. */
-function mongooseModels(sf: ts.SourceFile): Map<string, { table?: string; node: ts.Node }> {
+function mongooseModels(sf: ts.SourceFile): Map<string, { table?: string; node: ts.Node; schema?: ts.NewExpression }> {
   const imp = mongooseImports(sf);
-  const models = new Map<string, { table?: string; node: ts.Node }>();
+  const models = new Map<string, { table?: string; node: ts.Node; schema?: ts.NewExpression }>();
   if (imp.root.size === 0 && imp.model.size === 0) return models;
   const isSchemaNew = (e: ts.Expression): e is ts.NewExpression => ts.isNewExpression(e)
     && ((ts.isIdentifier(e.expression) && imp.schema.has(e.expression.text))
       || (ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "Schema" && imp.root.has(rootName(e.expression))));
   const schemaCollection = new Map<string, string | null>();
+  const schemaNode = new Map<string, ts.NewExpression | null>();
   const optionOf = (e: ts.NewExpression): string | null => {
     const opts = e.arguments?.[1];
     if (!opts) return null;
@@ -451,6 +516,7 @@ function mongooseModels(sf: ts.SourceFile): Map<string, { table?: string; node: 
   walk(sf, (node) => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && isSchemaNew(node.initializer)) {
       schemaCollection.set(node.name.text, optionOf(node.initializer));
+      schemaNode.set(node.name.text, schemaNode.has(node.name.text) ? null : node.initializer);
     }
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       let init = node.initializer;
@@ -479,14 +545,20 @@ function mongooseModels(sf: ts.SourceFile): Map<string, { table?: string; node: 
     const local = assignedName(node) ?? name;
     if (!local) return;
     let option: string | null | undefined;
-    if (schemaArg && ts.isIdentifier(schemaArg)) option = schemaCollection.get(schemaArg.text);
-    else if (schemaArg && isSchemaNew(schemaArg)) option = optionOf(schemaArg);
+    let schema: ts.NewExpression | undefined;
+    if (schemaArg && ts.isIdentifier(schemaArg)) {
+      option = schemaCollection.get(schemaArg.text);
+      schema = schemaNode.get(schemaArg.text) ?? undefined;
+    } else if (schemaArg && isSchemaNew(schemaArg)) {
+      option = optionOf(schemaArg);
+      schema = schemaArg;
+    }
     let table: string | undefined;
     if (collArg) table = stringValue(collArg);
     else if (option === "?") table = undefined;
     else if (typeof option === "string") table = option;
     else if (name !== undefined) table = mongooseCollection(name);
-    models.set(local, table === undefined ? { node } : { table, node });
+    models.set(local, table === undefined ? { node } : { table, node, ...(schema ? { schema } : {}) });
   });
   return models;
 }
@@ -559,41 +631,66 @@ function newDocModel(recv: ts.Expression): string | undefined {
 function prismaSchema(file: ParsedFile): DbPart {
   const tables: TableDef[] = [];
   const models: ModelDef[] = [];
+  const names = prismaNames(file.content);
+  const modelColumns: DbPart["modelColumns"] = [];
   for (const m of file.content.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)) {
     const mapped = m[2]!.match(/@@map\(\s*"([^"]+)"\s*\)/);
     const table = mapped ? mapped[1]! : m[1]!;
     const line = file.content.slice(0, m.index).split("\n").length;
-    tables.push({ name: table, file: file.rel, line, source: "prisma" });
+    const fields: Record<string, string> = {};
+    const columns = prismaColumns(m[2]!, line, names, fields);
+    tables.push({ name: table, file: file.rel, line, source: "prisma", ...(columns ? { columns } : {}) });
+    if (columns) modelColumns.push({ table, file: file.rel, columns, fields });
     models.push({ model: m[1]!, table, file: file.rel, source: "prisma" });
   }
-  return { dbAccess: [], tables, models };
+  return { ...emptyDb(), tables, models, modelColumns };
+}
+
+/** 0.7 §2a: the tables (with columns) and column changes of SQL DDL text, into `res`. */
+function addDdl(res: DbPart, rel: string, st: SqlText): boolean {
+  const ddl = parseDdl({ text: stripSqlComments(st.text), lines: st.lines });
+  for (const c of ddl.creates) {
+    res.tables.push({ name: c.name, file: rel, line: c.line, source: "migration", ...(c.columns ? { columns: c.columns } : {}) });
+  }
+  for (const { table, line, ...change } of ddl.changes) res.tableChanges.push({ table, file: rel, line, ...change });
+  return ddl.creates.length + ddl.changes.length > 0;
 }
 
 function sqlFile(file: ParsedFile): DbPart {
-  const tables: TableDef[] = [];
-  const content = stripSqlComments(file.content);
-  for (const m of content.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?([\w."`]+)/gi)) {
-    const name = m[1]!.replace(/["`]/g, "").split(".").pop()!;
-    tables.push({ name, file: file.rel, line: content.slice(0, m.index).split("\n").length, source: "migration" });
-  }
-  return { dbAccess: [], tables, models: [] };
+  const res = emptyDb();
+  addDdl(res, file.rel, sqlTextOf(file.content));
+  return res;
 }
 
 export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
   if (file.rel.endsWith(".prisma")) return prismaSchema(file);
   if (file.rel.endsWith(".sql")) return sqlFile(file);
-  const res: DbPart = { dbAccess: [], tables: [], models: [] };
+  const res: DbPart = emptyDb();
   if (!file.sf || !DB_DEPS.some((d) => ctx.deps.has(d))) return res;
+  let consts: Map<string, ts.Expression> | undefined;
+  let drizzleEnumsOf: Map<string, string[]> | undefined;
+  /** 0.7 §2a: CREATE / ALTER TABLE in a raw SQL literal (outside a migration's `down`). */
+  const rawDdl = (lit: ts.Expression, node: ts.Node): boolean => {
+    if (!looksLikeDdl(lit.getText()) || inDownMigration(node)) return false;
+    consts ??= sqlConsts(file.sf!);
+    const st = sqlTextOfNode(lit, consts, (x) => classTableName(node, x));
+    return st ? addDdl(res, file.rel, st) : false;
+  };
   const modelImports = ctx.deps.has("@adonisjs/lucid") ? lucidModelImports(file.sf) : new Map<string, ModelImport>();
   const drizzle = ctx.deps.has("drizzle-orm");
   const mongoose = ctx.deps.has("mongoose");
-  const mgModels = mongoose ? mongooseModels(file.sf) : new Map<string, { table?: string; node: ts.Node }>();
+  const mgModels = mongoose ? mongooseModels(file.sf) : new Map<string, { table?: string; node: ts.Node; schema?: ts.NewExpression }>();
   const mgImports = mongoose ? mongooseModelImports(file.sf) : new Map<string, ModelImport>();
   for (const [model, m] of mgModels) {
-    if (m.table !== undefined) res.models.push({ model, table: m.table, file: file.rel, source: "mongoose" });
+    if (m.table === undefined) continue;
+    res.models.push({ model, table: m.table, file: file.rel, source: "mongoose" });
+    const columns = m.schema ? mongooseColumns(m.schema) : undefined;
+    if (columns) res.modelColumns.push({ table: m.table, file: file.rel, columns });
   }
   const at = (n: ts.Node) => ({ file: file.rel, line: lineOf(n), symbol: enclosingSymbol(n) });
   const push = (a: DbAccessDraft) => res.dbAccess.push(a);
+  /** `{ columns }` when any were read (0.7 §2b), else nothing: absent means unknown. */
+  const cols = (c: string[]) => (c.length ? { columns: c } : {});
   const classRepoFields = new Map<ts.ClassLikeDeclaration, Map<string, string>>();
   const repoFieldsFor = (cls: ts.ClassLikeDeclaration): Map<string, string> => {
     let m = classRepoFields.get(cls);
@@ -607,12 +704,19 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
   walk(file.sf, (node) => {
     if (ts.isClassDeclaration(node)) {
       const m = modelClass(node, file.rel);
-      if (m) res.models.push(m);
+      if (m) {
+        res.models.push(m);
+        // 0.7 §2a: the columns the model declares, used for a table no migration in the repo describes.
+        const columns = m.source === "lucid" ? lucidColumns(node) : typeormColumns(node);
+        if (columns) res.modelColumns.push({ table: m.table, file: file.rel, columns });
+      }
     }
     if (ts.isTaggedTemplateExpression(node) && SQL_TAG_RE.test(lastName(node.tag))) {
       const tpl = node.template;
       const text = ts.isTemplateExpression(tpl) ? tpl.getText().slice(1, -1) : tpl.text;
-      for (const t of sqlTables(text)) push({ table: t.table, op: t.op, via: "sql", at: at(node) });
+      const found = sqlTables(text);
+      for (const t of found) push({ table: t.table, op: t.op, via: "sql", at: at(node), ...cols(sqlAccessColumns(text, t.table, t.op, found.length === 1)) });
+      rawDdl(tpl, node);
     }
     if (!ts.isCallExpression(node)) return;
     const e = node.expression;
@@ -621,14 +725,24 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
     if (arg0 && (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0) || ts.isTemplateExpression(arg0)) && SQL_CALL_RE.test(lastName(e))) {
       const text = ts.isTemplateExpression(arg0) ? arg0.getText().slice(1, -1) : arg0.text;
       const found = sqlTables(text);
-      for (const t of found) push({ table: t.table, op: t.op, via: "sql", at: at(node) });
-      if (found.length) return;
+      for (const t of found) push({ table: t.table, op: t.op, via: "sql", at: at(node), ...cols(sqlAccessColumns(text, t.table, t.op, found.length === 1)) });
+      if (found.length || rawDdl(arg0, node)) return;
     }
 
     if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && modelImports.has(e.expression.text) && MODEL_STATIC[e.name.text]) {
-      const op = e.name.text === "query" ? opFromChain(node) : MODEL_STATIC[e.name.text]!;
+      const method = e.name.text;
+      const op = method === "query" ? opFromChain(node) : MODEL_STATIC[method]!;
       const imp = modelImports.get(e.expression.text)!;
-      push({ model: imp.model, op, via: "lucid", at: at(node), ...(imp.defaultFrom ? { modelImport: imp.defaultFrom } : {}) });
+      // 0.7 §2b: Lucid names columns by its default snake_case naming of the model's keys.
+      let touched: string[] = [];
+      if (method === "query") touched = chainColumns(node, undefined, undefined, lucidSnake);
+      else if (/^(create|createMany|firstOrCreate|updateOrCreate|fetchOrCreateMany|updateOrCreateMany)$/.test(method)) {
+        touched = [...new Set([...rowKeys(node.arguments[0]), ...rowKeys(node.arguments[1])].map(lucidSnake))];
+      } else if (/^(findBy|findByOrFail|findManyBy)$/.test(method)) {
+        touched = node.arguments[0] && ts.isObjectLiteralExpression(node.arguments[0])
+          ? rowKeys(node.arguments[0]).map(lucidSnake) : stringArgsOf(node.arguments.slice(0, 1)).map(lucidSnake);
+      }
+      push({ model: imp.model, op, via: "lucid", at: at(node), ...(imp.defaultFrom ? { modelImport: imp.defaultFrom } : {}), ...cols(touched) });
       return;
     }
     // `new Customer(data).save()` / `const doc = new Customer(data); doc.save()` (v0.2a): an insert.
@@ -656,7 +770,7 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
       }
     }
     if (ctx.deps.has("@prisma/client") && ts.isPropertyAccessExpression(e) && PRISMA_OPS[e.name.text] && ts.isPropertyAccessExpression(e.expression) && /prisma|db|client|tx/i.test(rootName(e.expression))) {
-      push({ model: e.expression.name.text, op: PRISMA_OPS[e.name.text]!, via: "prisma", at: at(node) });
+      push({ model: e.expression.name.text, op: PRISMA_OPS[e.name.text]!, via: "prisma", at: at(node), ...cols(prismaKeys(arg0)) });
       return;
     }
     if (ts.isPropertyAccessExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.expression.kind === ts.SyntaxKind.ThisKeyword) {
@@ -680,6 +794,18 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
       push({ model: arg0.text, op: e.name.text as DbOp, via: "drizzle", at: at(node) });
       return;
     }
+    // 0.7 §2a: `schema.alterTable(name, (t) => …)` / knex's `schema.table(name, (t) => …)` change the columns.
+    if (ts.isPropertyAccessExpression(e) && arg0 && (e.name.text === "alterTable"
+      || (e.name.text === "table" && lastName(e.expression) === "schema" && node.arguments[1] && ts.isFunctionLike(node.arguments[1])))) {
+      const name = stringValue(arg0) ?? classTableName(node, arg0);
+      if (name && !inDownMigration(node)) {
+        const body = knexBody(node.arguments[1]);
+        res.tableChanges.push({
+          table: name, file: file.rel, line: lineOf(node), ...(body ?? { add: [], drop: [], rename: [], modify: [], unknown: true }),
+        });
+      }
+      return;
+    }
     if (ts.isPropertyAccessExpression(e) && ["from", "table", "into"].includes(e.name.text) && arg0) {
       // `client.knexQuery().table(Customer.table)` / `db.from(Customer.table)`: a Lucid model's own table, read
       // later from the model's definition (its static `table`, else Lucid's naming) — never guessed here.
@@ -688,7 +814,7 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
       if (modelTable && (QB_ROOTS.test(rootName(e.expression)) || ts.isCallExpression(e.expression))) {
         push({
           model: modelTable.model, op: opFromChain(node), via: "query-builder", at: at(node),
-          ...(modelTable.defaultFrom ? { modelImport: modelTable.defaultFrom } : {}),
+          ...(modelTable.defaultFrom ? { modelImport: modelTable.defaultFrom } : {}), ...cols(chainColumns(node)),
         });
         return;
       }
@@ -696,7 +822,7 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
       const table = raw === undefined ? undefined : qbTable(raw);
       if (raw !== undefined && !table) return;
       if (table && (QB_ROOTS.test(rootName(e.expression)) || ts.isCallExpression(e.expression))) {
-        push({ table, op: opFromChain(node), via: "query-builder", at: at(node) });
+        push({ table, op: opFromChain(node), via: "query-builder", at: at(node), ...cols(chainColumns(node, table, qbAlias(raw!))) });
         return;
       }
       if (!table && drizzle && ts.isIdentifier(arg0) && DRIZZLE_ROOTS.test(rootName(e.expression))) {
@@ -714,17 +840,22 @@ export function detectDb(file: ParsedFile, ctx: AdapterContext): DbPart {
     }
     if (ts.isIdentifier(e) && /^(knex|db|trx)$/.test(e.text) && stringValue(arg0)) {
       const table = qbTable(stringValue(arg0)!);
-      if (table) push({ table, op: opFromChain(node), via: "query-builder", at: at(node) });
+      if (table) push({ table, op: opFromChain(node), via: "query-builder", at: at(node), ...cols(chainColumns(node, table, qbAlias(stringValue(arg0)!))) });
       return;
     }
     if (ts.isPropertyAccessExpression(e) && /^createTable(IfNotExists)?$/.test(e.name.text) && arg0) {
       const name = stringValue(arg0) ?? classTableName(node, arg0);
-      if (name) res.tables.push({ name, file: file.rel, line: lineOf(node), source: "migration" });
+      if (!name) return;
+      // 0.7 §2a: its columns, unless it sits in a `down()` (that undoes some other migration's drop).
+      const body = inDownMigration(node) ? undefined : knexBody(node.arguments[1]);
+      res.tables.push({ name, file: file.rel, line: lineOf(node), source: "migration", ...(body ? { columns: createdColumns(body) } : {}) });
       return;
     }
     if (ts.isIdentifier(e) && /^(pgTable|mysqlTable|sqliteTable)$/.test(e.text) && stringValue(arg0) && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
       const table = stringValue(arg0)!;
-      res.tables.push({ name: table, file: file.rel, line: lineOf(node), source: "drizzle" });
+      drizzleEnumsOf ??= drizzleEnums(file.sf!);
+      const columns = drizzleColumns(node.arguments[1], drizzleEnumsOf);
+      res.tables.push({ name: table, file: file.rel, line: lineOf(node), source: "drizzle", ...(columns ? { columns } : {}) });
       res.models.push({ model: node.parent.name.text, table, file: file.rel, source: "drizzle" });
     }
   });

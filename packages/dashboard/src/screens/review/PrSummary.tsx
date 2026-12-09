@@ -1,9 +1,10 @@
 import { AlertTriangle, CircleCheck } from "lucide-react";
 import type { ReactNode } from "react";
 import type { PrSummary, SummaryCode, SummaryRisk, SummaryWhere, SummaryWrite } from "@/api/types";
+import { PrJourneys } from "./PrJourneys";
 
 // The top of This PR: what the PR does, in the order a reviewer reads it (0.5 spec §2–§3) — the status line, What it
-// does, Where it matters, What it writes, Before deploying, Code to check, Notes. Every string here is from the PR
+// does, the journeys it touches (0.7; an older snapshot shows Where it matters instead), What it writes, Before deploying, Code to check, Notes. Every string here is from the PR
 // (codeloom's detected facts) or from Claude, so it is only ever rendered as React text: never HTML, never markdown.
 
 const ENTRY_WORD: Record<string, string> = { page: "page", route: "route", consumer: "queue consumer" };
@@ -128,15 +129,29 @@ function CodeItem({ c, onOpen }: { c: SummaryCode; onOpen?: (ref: string) => voi
   );
 }
 
-/** The PR summary section. `onOpenCode` opens a changed function's diff in the page's code panel. */
-export function PrSummarySection({ summary, onOpenCode }: { summary: PrSummary; onOpenCode: (ref: string) => void }) {
+/** The PR summary section. `onOpenCode` opens a changed function's diff (or a journey stop's code, on that journey's
+ * own chain when the page lists it) in the page's code panel. `variant` "reviewers": inside the 0.7 page's "For
+ * reviewers", where the story tabs already say what the PR does, its journeys and what to do before deploying — only
+ * What it writes, Code to check and Notes are left. */
+export function PrSummarySection({
+  summary,
+  onOpenCode,
+  variant = "full",
+}: {
+  summary: PrSummary;
+  onOpenCode: (ref: string, chainId?: string) => void;
+  variant?: "full" | "reviewers";
+}) {
+  const full = variant === "full";
   const checked = summary.status === "checked";
   const more = summary.more ?? { whereItMatters: 0, writes: 0, readsOnly: 0, beforeDeploying: 0, beforeDeployingAdded: 0, codeToCheck: 0, codeToCheckAdded: 0 };
   const where = list(summary.whereItMatters);
+  // 0.7: the journeys replace Where it matters; a snapshot from before 0.7 has none.
+  const journeys = full && Array.isArray(summary.journeys) ? summary.journeys : undefined;
   const writes = list(summary.writes);
   const reads = list(summary.readsOnly);
   const further = list(summary.furtherAlong).filter((x) => x && typeof x.repo === "string" && Array.isArray(x.names));
-  const risks = list(summary.beforeDeploying);
+  const risks = full ? list(summary.beforeDeploying) : [];
   const detectedRisks = risks.filter((r) => r.detected);
   const addedRisks = risks.filter((r) => !r.detected);
   const code = list(summary.codeToCheck);
@@ -149,9 +164,9 @@ export function PrSummarySection({ summary, onOpenCode }: { summary: PrSummary; 
     <section aria-labelledby="pr-summary-title" className="flex flex-col gap-4 rounded-xl border border-border bg-card p-5 text-[13.5px]">
       <div className="flex flex-col gap-1">
         <h2 id="pr-summary-title" className="text-xl font-bold tracking-[-0.02em]">
-          What this PR does
+          {full ? "What this PR does" : "What it writes and code to check"}
         </h2>
-        {checked ? (
+        {!full ? null : checked ? (
           <p className="flex items-center gap-1.5 text-[12.5px] text-success">
             <CircleCheck aria-hidden className="size-3.5 flex-none" />
             <span>{on ? `Checked by Claude ${on}` : "Checked by Claude"}</span>
@@ -163,21 +178,25 @@ export function PrSummarySection({ summary, onOpenCode }: { summary: PrSummary; 
         )}
       </div>
 
-      {checked && summary.whatItDoes ? <p className="max-w-[72ch] text-[15px] leading-relaxed">{summary.whatItDoes}</p> : null}
+      {full && checked && summary.whatItDoes ? <p className="max-w-[72ch] text-[15px] leading-relaxed">{summary.whatItDoes}</p> : null}
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <Sub title="Where it matters">
-          {where.length === 0 ? (
-            <p className={muted}>No entry point on the map reaches the changed code.</p>
-          ) : (
-            <ul aria-label="Where it matters" className="flex flex-col gap-1">
-              {where.map((w, i) => (
-                <WhereItem key={i} w={w} />
-              ))}
-              <More n={count(more.whereItMatters)} />
-            </ul>
-          )}
-        </Sub>
+      {journeys !== undefined ? <PrJourneys journeys={journeys} more={count(more.journeys)} onOpen={onOpenCode} /> : null}
+
+      <div className={journeys !== undefined ? "flex flex-col gap-4" : "grid grid-cols-1 gap-4 md:grid-cols-2"}>
+        {full && journeys === undefined ? (
+          <Sub title="Where it matters">
+            {where.length === 0 ? (
+              <p className={muted}>No entry point on the map reaches the changed code.</p>
+            ) : (
+              <ul aria-label="Where it matters" className="flex flex-col gap-1">
+                {where.map((w, i) => (
+                  <WhereItem key={i} w={w} />
+                ))}
+                <More n={count(more.whereItMatters)} />
+              </ul>
+            )}
+          </Sub>
+        ) : null}
 
         <Sub title="What it writes">
           {writes.length === 0 ? (

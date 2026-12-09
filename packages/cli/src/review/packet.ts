@@ -11,8 +11,13 @@ import { repoAbsPath } from "../workspace/registry.js";
 // commit messages; capped at PACKET_LIMITS.chars characters of JSON, with every cut listed in `cut`.
 
 export const PACKET_LIMITS = {
-  /** The whole packet, as packetText() — the exact text inlined in the check-pr prompt (~6k tokens). */
-  chars: 24_000,
+  /** The whole packet, as packetText() — the exact text inlined in the check-pr prompt (~10k tokens): the draft part
+   * (draftChars) plus the 0.7 story overview (overviewChars). */
+  chars: 40_000,
+  /** The draft, hunks, commits, journeys and facts. */
+  draftChars: 24_000,
+  /** The 0.7 story overview: sources, the API list with ids, the tables, the deploy steps. */
+  overviewChars: 15_500,
   /** Lines of one diff hunk. */
   hunkLines: 60,
   /** Lines of every hunk together. */
@@ -55,6 +60,39 @@ export interface PacketHunk {
   lines: string[];
 }
 
+/** 0.7 §2: a journey the PR touches, for Claude to name and annotate. A stop's id is "<journey id>#<n>". */
+export interface PacketJourney {
+  id: string;
+  name: string;
+  isNew: boolean;
+  /** "#<n> <function> (<mark>)" in call order, e.g. "#5 CustomerService.create (changed)"; marks: new, changed,
+   * guess. Under size pressure only the entry and the marked stops are kept. */
+  stops: string[];
+}
+
+/** 0.7 story §3: what Claude reads first — the PR's own words, its APIs (with ids for pr_api and the story) and tables
+ * (for pr_table). The code of each API comes from pr_api. */
+export interface PacketOverview {
+  sources: Array<{ id: string; label: string; text: string }>;
+  apis: Array<{
+    id: string;
+    kind: string;
+    /** "METHOD /path", the queue, or the page's path. */
+    name: string;
+    isNew: boolean;
+    handler: string;
+    /** "<repo>/<file>:<line>". */
+    at: string;
+    stops: number;
+    tables: string[];
+    requestFields?: string[];
+    errorCodes?: string[];
+  }>;
+  apisMore: number;
+  tables: Array<{ name: string; isNew: boolean; altered: boolean; columns?: string[] | null; usedBy: string[] }>;
+  deploy: { migrations: string[]; env: string[] };
+}
+
 export interface CheckPacket {
   version: 1;
   repoId: string;
@@ -74,6 +112,9 @@ export interface CheckPacket {
   hunks: PacketHunk[];
   /** Commit subjects (and, indented by two spaces, their body lines), oldest first. */
   commits: string[];
+  /** 0.7 §2: the journeys the PR touches (new first), with their stop ids — what journeyNames and stopNotes
+   * may name. */
+  journeys: PacketJourney[];
   /** Every name Claude may use: save_pr_review refuses any other. */
   facts: {
     functions: string[];
@@ -86,6 +127,8 @@ export interface CheckPacket {
   };
   /** What was left out to fit the caps, one line per list, e.g. "hunks: kept 400 of 912 lines". */
   cut: string[];
+  /** 0.7 story §3: absent for a review.json from before the story. */
+  overview?: PacketOverview;
 }
 
 /** The packet exactly as it is inlined in the check-pr prompt and printed by `codeloom review --packet`. */
@@ -105,6 +148,11 @@ const FACT_KEYS: FactKey[] = ["functions", "routes", "pages", "queues", "tables"
 const DRAFT_CUT_ORDER: DraftKey[] = ["alsoChanged", "readsOnly", "whereItMatters", "writes", "beforeDeploying", "codeToCheck"];
 /** Commit lines kept until every hunk is cut (the subjects say what the PR is for). */
 const KEEP_COMMIT_LINES = 10;
+/** Code lines kept before the draft's least useful lists are cut (0.7 spec §3: Claude must get the code). */
+const CODE_FLOOR_LINES = 200;
+/** Below this many lines each, the last functions in draft order lose their code first, so the first keep a
+ * readable amount instead of every function keeping a line or two. */
+const MIN_FUNCTION_LINES = 10;
 
 /** One changed function's hunks, each already clipped to PACKET_LIMITS.hunkLines (`long`: it was longer). */
 interface SourceHunks {
@@ -127,13 +175,13 @@ function citedBy(draft: CheckPacket["draft"], queueNames: ReadonlySet<string>): 
   };
 }
 
-/** Lines per function when every function may keep at most `cap` lines (in hunk order), plus `extra.get(name)`
- * more for the functions given leftover budget. */
-function hunksAt(source: SourceHunks[], cap: number, extra: ReadonlyMap<string, number> = new Map()): { hunks: PacketHunk[]; longIncluded: number } {
+/** Lines per function when each of the first `k` functions may keep at most `cap` lines (in hunk order) and the
+ * rest none, plus `extra.get(name)` more for the functions given leftover budget. */
+function hunksAt(source: SourceHunks[], k: number, cap: number, extra: ReadonlyMap<string, number> = new Map()): { hunks: PacketHunk[]; longIncluded: number } {
   const hunks: PacketHunk[] = [];
   let longIncluded = 0;
-  for (const f of source) {
-    let room = cap + (extra.get(f.name) ?? 0);
+  for (const [i, f] of source.entries()) {
+    let room = (i < k ? cap : 0) + (extra.get(f.name) ?? 0);
     for (const h of f.hunks) {
       if (room <= 0) break;
       const lines = h.lines.slice(0, room);
@@ -145,8 +193,8 @@ function hunksAt(source: SourceHunks[], cap: number, extra: ReadonlyMap<string, 
   return { hunks, longIncluded };
 }
 
-const totalLines = (source: SourceHunks[], cap: number): number =>
-  source.reduce((n, f) => n + Math.min(cap, f.hunks.reduce((m, h) => m + h.lines.length, 0)), 0);
+const ownLines = (f: SourceHunks): number => f.hunks.reduce((m, h) => m + h.lines.length, 0);
+const totalLines = (source: SourceHunks[], cap: number): number => source.reduce((n, f) => n + Math.min(cap, ownLines(f)), 0);
 
 /** The largest n in [0, max] with fits(n), given fits(0) is the fallback (binary search). */
 function largest(max: number, fits: (n: number) => boolean): number {
@@ -158,6 +206,31 @@ function largest(max: number, fits: (n: number) => boolean): number {
     else hi = mid - 1;
   }
   return lo;
+}
+
+/** How `budget` code lines are shared out (functions in draft order): an even per-function cap over the first `k`
+ * functions, the rest keeping none. Every function while the even cap leaves each at least MIN_FUNCTION_LINES (or
+ * all of its code); below that, the fewest functions are dropped from the end so it does. */
+function share(source: SourceHunks[], budget: number): { k: number; cap: number } {
+  if (source.length === 0 || budget <= 0) return { k: 0, cap: 0 };
+  const most = source.reduce((m, f) => Math.max(m, ownLines(f)), 0);
+  const capFor = (k: number): number => largest(most, (cap) => totalLines(source.slice(0, k), cap) <= budget);
+  const readable = (k: number): boolean => {
+    const cap = capFor(k);
+    return cap >= MIN_FUNCTION_LINES || source.slice(0, k).every((f) => ownLines(f) <= cap);
+  };
+  const k = 1 + largest(source.length - 1, (j) => readable(j + 1));
+  return { k, cap: capFor(k) };
+}
+
+/** The first `n` commit lines, subjects first: every subject (oldest first) before any body line, then body lines
+ * in order; the lines keep their order. */
+function commitsWithin(lines: string[], n: number): string[] {
+  if (n >= lines.length) return lines;
+  const isSubject = (l: string): boolean => !l.startsWith("  ");
+  let subjects = Math.min(n, lines.filter(isSubject).length);
+  let bodies = n - subjects;
+  return lines.filter((l) => (isSubject(l) ? subjects-- > 0 : bodies-- > 0));
 }
 
 /** Every name the Review offers, by kind (before any cap): the changed functions and the function/handler stops of
@@ -197,12 +270,14 @@ export function reviewFacts(review: Review): Record<FactKey, Set<string>> {
 }
 
 /** The packet for an already-built Review and its commit lines (oldest first). Pure: no git, no files.
- * Caps first (each hunk ≤ 60 lines, ≤ 400 hunk lines shared evenly between the changed functions, ≤ 40 commit
- * lines, ≤ 300 characters a string, ≤ 100 items a list — never below what the draft cites); then, while the JSON
- * is over 24,000 characters, cuts in this order: fact names the draft does not cite; commit lines beyond the
- * first 10; every function's code evenly (no function loses all of its code before the others are cut down);
- * the remaining commit lines; then draft items — each with its facts — risks and changed functions last.
- * A fact the draft cites is never cut while the draft still cites it. Every cut is listed in `cut`. */
+ * Caps first (each hunk ≤ 60 lines, ≤ 400 hunk lines shared evenly between the changed and new functions — see
+ * share() — ≤ 40 commit lines, subjects first, ≤ 300 characters a string, ≤ 100 items a list — never below what the
+ * draft cites); then, while the JSON is over 24,000 characters, cuts in this order: fact names the draft does not
+ * cite; commit lines beyond the first 10; the code, evenly, down to 200 lines; Also changed and Reads only; the
+ * functions at the end of Code to check that keep no code; the rest of the code; the remaining commit lines; then
+ * draft items — each with its facts — risks and changed functions last. So the code and the commit subjects
+ * survive a long draft (0.7 spec §3). A fact the draft cites is never cut while the draft still cites it. Every
+ * cut is listed in `cut`. */
 export function packetFromReview(review: Review, commitLinesIn: string[]): CheckPacket {
   const journeyName = new Map(review.journeys.map((j) => [j.id, j.name]));
   const nodes = codeToCheckOrder(review); // as the draft lists them
@@ -261,7 +336,7 @@ export function packetFromReview(review: Review, commitLinesIn: string[]): Check
     uncitedKept[k] = Math.min(uncited[k].length, Math.max(0, L - cited0[k].length));
   }
 
-  // Code: each hunk ≤ 60 lines; then one per-function line cap shared evenly so all of it fits in 400 lines.
+  // Code: each hunk ≤ 60 lines; then at most 400 lines in all, shared out by share().
   const source: SourceHunks[] = nodes.slice(0, L).map((n) => ({
     name: clip(n.symbol),
     file: clip(`${n.repo}/${n.file}`),
@@ -272,13 +347,32 @@ export function packetFromReview(review: Review, commitLinesIn: string[]): Check
     })),
   }));
   const allHunkLines = nodes.reduce((n, x) => n + x.hunks.reduce((m, h) => m + h.lines.length, 0), 0);
-  const maxPerFunction = source.reduce((m, f) => Math.max(m, f.hunks.reduce((k, h) => k + h.lines.length, 0)), 0);
-  let lineCap = largest(maxPerFunction, (cap) => totalLines(source, cap) <= PACKET_LIMITS.totalHunkLines);
+  const functionsWithCode = source.filter((f) => ownLines(f) > 0).length;
+  /** Code lines in all, before `extra`. */
+  let budget = Math.min(PACKET_LIMITS.totalHunkLines, source.reduce((n, f) => n + ownLines(f), 0));
 
-  /** Lines a function keeps beyond `lineCap`: the budget an even cut leaves unused, given in draft order. */
+  /** Lines a function keeps beyond its share: the budget the share leaves unused, given in draft order. */
   const extra = new Map<string, number>();
   const commitsAll = commitLinesIn.map(clip);
   let commitsKept = Math.min(commitsAll.length, PACKET_LIMITS.commitLines);
+
+  // Journeys (0.7 §2): every stop, or — under size pressure — only the entry and the marked stops; then fewer.
+  const journeysAll = review.prJourneys ?? [];
+  let journeysKept = journeysAll.length;
+  let journeyStopsAll = true;
+  const packetJourneys = (): PacketJourney[] =>
+    journeysAll.slice(0, journeysKept).map((j) => ({
+      id: j.id,
+      name: clip(String(j.name)),
+      isNew: j.isNew === true,
+      stops: j.stops
+        .map((st, i) => ({ st, n: String(st.id).slice(String(j.id).length + 1), i }))
+        .filter(({ st, i }) => journeyStopsAll || i === 0 || st.mark !== null)
+        .map(({ st, n }) => {
+          const marks = [st.mark, st.guess ? "guess" : null].filter((m) => m !== null);
+          return clip(`#${n} ${String(st.fn)}${marks.length > 0 ? ` (${marks.join(", ")})` : ""}`);
+        }),
+    }));
 
   const assemble = (): CheckPacket => {
     const draft = draftNow();
@@ -286,7 +380,9 @@ export function packetFromReview(review: Review, commitLinesIn: string[]): Check
     const facts = Object.fromEntries(FACT_KEYS.map((k) => [k, [...cited[k], ...uncited[k].slice(0, uncitedKept[k])]])) as CheckPacket["facts"];
     // Only the code of functions the draft still lists.
     const listed = new Set(draft.codeToCheck.map((c) => c.name));
-    const { hunks, longIncluded } = hunksAt(source.filter((f) => listed.has(f.name)), lineCap, extra);
+    const fns = source.filter((f) => listed.has(f.name));
+    const { k, cap } = share(fns, budget);
+    const { hunks, longIncluded } = hunksAt(fns, k, cap, extra);
     const cut: string[] = [];
     const keptOf = (key: string, kept: number, of: number, unit = ""): void => {
       if (kept < of) cut.push(`${key}: kept ${kept} of ${of}${unit}`);
@@ -294,8 +390,11 @@ export function packetFromReview(review: Review, commitLinesIn: string[]): Check
     for (const k of DRAFT_CUT_ORDER) keptOf(`draft.${k}`, (draft[k] as unknown[]).length, draftTotal[k]);
     const keptLines = hunks.reduce((n, h) => n + h.lines.length, 0);
     keptOf("hunk lines", keptLines, allHunkLines);
+    keptOf("functions with code", new Set(hunks.filter((h) => h.lines.length > 0).map((h) => h.name)).size, functionsWithCode);
     if (longIncluded > 0) cut.push(`hunks: ${longIncluded} hunk${longIncluded === 1 ? "" : "s"} longer than ${PACKET_LIMITS.hunkLines} lines, each cut to at most ${PACKET_LIMITS.hunkLines}`);
     keptOf("commits", commitsKept, commitsAll.length, " lines");
+    keptOf("journeys", journeysKept, journeysAll.length);
+    if (!journeyStopsAll) cut.push("journeys: only each entry and its new or changed stops are listed");
     for (const k of FACT_KEYS) keptOf(`facts.${k}`, facts[k].length, factTotal[k]);
     return {
       version: 1,
@@ -305,12 +404,13 @@ export function packetFromReview(review: Review, commitLinesIn: string[]): Check
       baseRef: clip(review.baseRef),
       draft,
       hunks,
-      commits: commitsAll.slice(0, commitsKept),
+      commits: commitsWithin(commitsAll, commitsKept),
+      journeys: packetJourneys(),
       facts,
       cut,
     };
   };
-  const fits = (): boolean => packetText(assemble()).length <= PACKET_LIMITS.chars;
+  const fits = (): boolean => packetText(assemble()).length <= PACKET_LIMITS.draftChars;
 
   // 1. Fact names the draft does not cite, longest list first.
   while (!fits()) {
@@ -322,35 +422,123 @@ export function packetFromReview(review: Review, commitLinesIn: string[]): Check
   }
   // 2. Commit lines beyond the first few.
   while (!fits() && commitsKept > KEEP_COMMIT_LINES) commitsKept--;
-  // 3. Every function's code, evenly.
+  // 2b. Journeys' unmarked stops (the entry stays).
+  if (!fits()) journeyStopsAll = false;
+  // 3. The code, evenly, down to CODE_FLOOR_LINES.
+  const floor = Math.min(budget, CODE_FLOOR_LINES);
   if (!fits()) {
-    const was = lineCap;
-    lineCap = largest(was, (cap) => {
-      lineCap = cap;
-      return cap === 0 || fits();
-    });
-  }
-  // 3b. What the even cut (and the 400-line cap's rounding) left unused goes to the changed functions in draft
-  //     order — the most important first — so a long list of functions does not leave every one with no code.
-  let used = totalLines(source, lineCap);
-  for (const f of source) {
-    const own = f.hunks.reduce((n, h) => n + h.lines.length, 0);
-    const most = Math.min(own - Math.min(own, lineCap), PACKET_LIMITS.totalHunkLines - used);
-    if (most <= 0) continue;
-    const more = largest(most, (n) => {
-      extra.set(f.name, n);
+    const was = budget;
+    budget = floor + largest(was - floor, (n) => {
+      budget = floor + n;
       return n === 0 || fits();
     });
-    if (more > 0) extra.set(f.name, more);
-    else extra.delete(f.name);
-    used += more;
   }
-  // 4. The remaining commit lines.
+  // 4. The draft's least useful lists: files on no journey, tables only read.
+  for (const k of ["alsoChanged", "readsOnly"] as const) while (!fits() && draftKept[k] > 0) draftKept[k]--;
+  // 5. Functions at the end of Code to check that keep no code here (their names alone help Claude least).
+  while (draftKept.codeToCheck > 0) {
+    const p = assemble();
+    if (packetText(p).length <= PACKET_LIMITS.draftChars) break;
+    const last = p.draft.codeToCheck.at(-1)!;
+    if (p.hunks.some((h) => h.name === last.name && h.lines.length > 0)) break;
+    draftKept.codeToCheck--;
+  }
+  // 6. The rest of the code, evenly.
+  if (!fits()) {
+    const was = budget;
+    budget = largest(was, (n) => {
+      budget = n;
+      return n === 0 || fits();
+    });
+  }
+  // 6b. What the share (and the 400-line cap's rounding) left unused goes to the functions in draft order — the
+  //     most important first — so a long list of functions does not leave every one with little code.
+  {
+    const fns = source.filter((f) => new Set(draftNow().codeToCheck.map((c) => c.name)).has(f.name));
+    const { k, cap } = share(fns, budget);
+    let used = fns.reduce((n, f, i) => n + (i < k ? Math.min(cap, ownLines(f)) : 0), 0);
+    for (const [i, f] of fns.entries()) {
+      const own = ownLines(f);
+      const most = Math.min(own - (i < k ? Math.min(own, cap) : 0), PACKET_LIMITS.totalHunkLines - used);
+      if (most <= 0) continue;
+      const more = largest(most, (n) => {
+        extra.set(f.name, n);
+        return n === 0 || fits();
+      });
+      if (more > 0) extra.set(f.name, more);
+      else extra.delete(f.name);
+      used += more;
+    }
+  }
+  // 7. The remaining commit lines.
   while (!fits() && commitsKept > 0) commitsKept--;
-  // 5. Draft items with their facts, what codeloom detected last.
+  // 7b. Whole journeys, the last ranked first.
+  while (!fits() && journeysKept > 0) journeysKept--;
+  // 8. Draft items with their facts, what codeloom detected last.
   for (const k of DRAFT_CUT_ORDER) while (!fits() && draftKept[k] > 0) draftKept[k]--;
-  return assemble();
+  const packet = assemble();
+  const overview = overviewOf(review);
+  return overview === undefined ? packet : { ...packet, cut: [...packet.cut, ...overview.cut], overview: overview.overview };
 }
+
+/** The 0.7 story overview of `review` within PACKET_LIMITS.overviewChars: cut, in order, the source texts (to 600, then
+ * 300 characters), the tables' column lists, the APIs' request fields and error codes (pr_api has them), the commit
+ * sources from the end, the tables from the end, then the APIs from the end; every cut listed. */
+function overviewOf(review: Review): { overview: PacketOverview; cut: string[] } | undefined {
+  if (review.apis === undefined) return undefined;
+  const apisAll = review.apis;
+  const tablesAll = review.prTables ?? [];
+  const sourcesAll = review.sources ?? [];
+  const state = { sourceChars: PACKET_LIMITS.stringChars * 5, columns: true, apiFacts: true, sources: sourcesAll.length, tables: tablesAll.length, apis: apisAll.length };
+  const clipTo = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  const build = (): PacketOverview => ({
+    sources: sourcesAll.slice(0, state.sources).map((x) => ({ id: clip(x.id), label: clip(x.label), text: clipTo(String(x.text), state.sourceChars) })),
+    apis: apisAll.slice(0, state.apis).map((a) => ({
+      id: a.id,
+      kind: a.kind,
+      name: clip(a.kind === "route" ? `${a.method ?? ""} ${a.path ?? ""}`.trim() : (a.queue ?? a.path ?? "")),
+      isNew: a.isNew,
+      handler: clip(a.handler),
+      at: clip(`${a.repo}/${a.file}:${a.line}`),
+      stops: a.stops.length,
+      tables: a.tables.map((t) => clip(t.table)),
+      ...(state.apiFacts ? { requestFields: a.requestFields.slice(0, 30).map(clip), errorCodes: a.errorCodes.slice(0, 30).map(clip) } : {}),
+    })),
+    apisMore: (review.apisMore ?? 0) + (apisAll.length - state.apis),
+    tables: tablesAll.slice(0, state.tables).map((t) => ({
+      name: clip(t.name),
+      isNew: t.isNew,
+      altered: t.altered,
+      ...(state.columns ? { columns: t.columns === null ? null : t.columns.slice(0, 80).map((c) => clip(c.name)) } : {}),
+      usedBy: t.usedBy.slice(0, 40),
+    })),
+    deploy: {
+      migrations: (review.deploy?.migrations ?? []).slice(0, L_OVERVIEW).map((m) => clip(`${m.file}${m.tables.length > 0 ? ` (${m.tables.join(", ")})` : ""}`)),
+      env: (review.deploy?.env ?? []).slice(0, L_OVERVIEW).map((e) => clip(`${e.name}${e.default !== undefined ? ` (default ${e.default})` : ""} — ${e.file}:${e.line}`)),
+    },
+  });
+  const fits = (): boolean => JSON.stringify(build()).length <= PACKET_LIMITS.overviewChars;
+  const cut: string[] = [];
+  if (!fits()) state.sourceChars = 600;
+  if (!fits()) state.sourceChars = 300;
+  if (!fits()) state.columns = false;
+  if (!fits()) state.apiFacts = false;
+  const isCommit = (i: number): boolean => sourcesAll[i]?.id.startsWith("commit:") === true;
+  while (!fits() && state.sources > 0 && isCommit(state.sources - 1)) state.sources--;
+  while (!fits() && state.tables > 0) state.tables--;
+  while (!fits() && state.apis > 0) state.apis--;
+  while (!fits() && state.sources > 0) state.sources--;
+  if (state.sourceChars < PACKET_LIMITS.stringChars * 5) cut.push(`overview.sources: texts cut to ${state.sourceChars} characters`);
+  if (!state.columns) cut.push("overview.tables: column lists left out (pr_table has them)");
+  if (!state.apiFacts) cut.push("overview.apis: request fields and error codes left out (pr_api has them)");
+  if (state.sources < sourcesAll.length) cut.push(`overview.sources: kept ${state.sources} of ${sourcesAll.length}`);
+  if (state.tables < tablesAll.length) cut.push(`overview.tables: kept ${state.tables} of ${tablesAll.length}`);
+  if (state.apis < apisAll.length) cut.push(`overview.apis: kept ${state.apis} of ${apisAll.length}`);
+  return { overview: build(), cut };
+}
+
+/** Migrations and env vars listed in the overview. */
+const L_OVERVIEW = 60;
 
 /** Commit subjects and body lines of base..head (oldest first, blank lines dropped, bodies indented). */
 function commitLines(dir: string, base: string, head: string): string[] {
@@ -381,5 +569,11 @@ export function packetForReview(start: string, review: Review): CheckPacket {
  * review` does, same `--repo` rules) and reads the commit messages. Read only: keeping the packet for
  * save_pr_review is saved.ts's rememberPacket. */
 export function buildCheckPacket(start: string, baseRef: string, opts: { repoId?: string } = {}): CheckPacket {
-  return packetForReview(start, buildReview(start, baseRef, opts.repoId !== undefined ? { repoId: opts.repoId } : {}));
+  return buildCheckPacketWithReview(start, baseRef, opts).packet;
+}
+
+/** buildCheckPacket, with the Review it was built from (for rememberPacket's story facts). */
+export function buildCheckPacketWithReview(start: string, baseRef: string, opts: { repoId?: string } = {}): { packet: CheckPacket; review: Review } {
+  const review = buildReview(start, baseRef, opts.repoId !== undefined ? { repoId: opts.repoId } : {});
+  return { packet: packetForReview(start, review), review };
 }

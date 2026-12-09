@@ -245,8 +245,8 @@ describe("handler-store hops carry the worst confidence of their path (final rev
       "src/server.ts": [
         "import express from \"express\";",
         "const app = express();",
-        "export async function createOrderHandler(req, res, svc) {",
-        "  const order = await svc.createOrder(req.body);",
+        "export async function createOrderHandler(req, res, orderService) {",
+        "  const order = await orderService.createOrder(req.body);",
         "  res.json(order);",
         "}",
         "app.post(\"/orders\", createOrderHandler);",

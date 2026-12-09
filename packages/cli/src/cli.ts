@@ -9,6 +9,7 @@ import { effectiveYes, formatInitWizard, readlineAsk, runInitWizard } from "./co
 import { formatIndexSummary, formatLinkSummary, runIndex, runLink } from "./commands/index-cmd.js";
 import { runAskCommand, runGaps, spawnInherit } from "./commands/gaps.js";
 import { isInteractive, parseReviewFormat, runReviewCommand, terminalConfirm } from "./commands/review.js";
+import { ghPrInfo } from "./review/pr-info.js";
 import { runPrCommand } from "./commands/pr.js";
 import { runServeCommand } from "./commands/serve.js";
 import { parseMaxSize, parsePrNumber, runSnapshot, runSnapshotSite } from "./commands/snapshot.js";
@@ -117,12 +118,13 @@ export function buildProgram(): Command {
     .option("--repo <id>", "in a folder of separate repos: the repo the pull request is in (only its history is diffed)")
     .option("--format <format>", "markdown (default: the draft), full (every touched chain, the 0.4 layout) or json (the Review model)", "markdown")
     .option("--link <url>", 'add an "Open the full review map" line to the markdown, pointing at this URL')
-    .option("--packet", "print the check packet Claude reads (JSON, at most 24,000 characters) instead of the block")
-    .option("--check", "let Claude check and correct the draft now (runs your Claude Code, allowed only save_pr_review), then print the checked block")
-    .action(async (opts: { base: string; format: string; link?: string; repo?: string; packet?: boolean; check?: boolean }) => {
+    .option("--body-file <file>", "the PR description, a source Claude may quote for the problem")
+    .option("--packet", "print the check packet Claude reads (JSON, at most 40,000 characters) instead of the block")
+    .option("--check", "let Claude check the PR and write its story now (runs your Claude Code, allowed only pr_api, pr_table and save_pr_review), then print the checked block")
+    .action(async (opts: { base: string; format: string; link?: string; repo?: string; packet?: boolean; check?: boolean; bodyFile?: string }) => {
       await runReviewCommand(
         process.cwd(),
-        { base: opts.base, format: parseReviewFormat(opts.format), link: opts.link, repo: opts.repo, packet: opts.packet, check: opts.check },
+        { base: opts.base, format: parseReviewFormat(opts.format), link: opts.link, repo: opts.repo, packet: opts.packet, check: opts.check, bodyFile: opts.bodyFile },
         { claude: findClaude(), run: runClaudeHeadless, interactive: isInteractive(), confirm: terminalConfirm, print: (t) => console.log(t), warn: (l) => console.error(l) },
       );
     });
@@ -132,16 +134,17 @@ export function buildProgram(): Command {
     .description("On a PR branch: index, build the PR review, let Claude check it if you say so, and open one page that shows what the PR does (also prints the block for the PR description)")
     .option("--base <ref>", 'the ref to compare against (default: origin/main, else main, else master)')
     .option("--repo <id>", "in a folder of separate repos: the repo the pull request is in")
-    .option("--check", "let Claude check the PR now, without asking (runs your Claude Code, allowed only save_pr_review)")
+    .option("--check", "let Claude check the PR and write its story now, without asking (runs your Claude Code, allowed only pr_api, pr_table and save_pr_review)")
+    .option("--body-file <file>", "the PR description, a source Claude may quote for the problem (default: on GitHub, gh pr view when gh works)")
     .option("--recheck", "check again even though Claude already saved a review of this head, replacing it (runs without asking, like --check)")
     .option("--no-open", "print the page's URL but do not open a browser")
     .option("--port <port>", "port for the local page (default: a free one)")
     .option("--out <dir>", "folder to write the page into (default: .codeloom/pr/<short head>/ in the workspace folder, or in a group's data folder ~/.codeloom/groups/<group>-<hash>/: never inside your repo)")
-    .action(async (opts: { base?: string; repo?: string; check?: boolean; recheck?: boolean; open: boolean; port?: string; out?: string }) => {
+    .action(async (opts: { base?: string; repo?: string; check?: boolean; recheck?: boolean; open: boolean; port?: string; out?: string; bodyFile?: string }) => {
       const port = parsePort(opts.port);
       const result = await runPrCommand(
         process.cwd(),
-        { base: opts.base, repo: opts.repo, check: opts.check, recheck: opts.recheck, open: opts.open, port, out: opts.out },
+        { base: opts.base, repo: opts.repo, check: opts.check, recheck: opts.recheck, open: opts.open, port, out: opts.out, bodyFile: opts.bodyFile },
         {
           claude: findClaude(),
           run: runClaudeHeadless,
@@ -152,6 +155,7 @@ export function buildProgram(): Command {
           index: (start) => runIndex(start),
           open: openBrowser,
           serve: (dir, p) => serveStaticSite(dir, { port: p }),
+          prInfo: ghPrInfo,
         },
       );
       if (result.url === undefined) return;

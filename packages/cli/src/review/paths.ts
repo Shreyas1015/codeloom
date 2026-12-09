@@ -79,8 +79,9 @@ const count = (n: unknown): number => (typeof n === "number" && Number.isFinite(
 
 /** Code to check's order (the draft and the check packet alike): changed functions a touched chain stops at
  * first (its own stop, or its own call — a call changed through its function carries that function's name),
- * then the other changed ones, then new, then deleted; bigger changes first within each. So a big new file's
- * functions never push the changed callers out of the first 8. */
+ * then the other changed ones, then new ones a touched chain stops at, then the other new ones, then deleted;
+ * bigger changes first within each. So a big new file's functions never push the changed callers out of the
+ * first 8, and a new route's handler comes before a new helper nothing reaches. */
 export function codeToCheckOrder(review: Review): ReviewNodeChange[] {
   const stopRefs = new Set<string>();
   const callers = new Set<string>();
@@ -93,10 +94,9 @@ export function codeToCheckOrder(review: Review): ReviewNodeChange[] {
     }
   }
   const rank = (n: ReviewNodeChange): number => {
-    if (n.before === null) return 2;
-    if (n.after === null) return 3;
+    if (n.after === null) return 4;
     const onChain = stopRefs.has(n.ref) || callers.has(`${n.repo}\0${n.file}\0${n.symbol}`) || (Array.isArray(n.journeys) && n.journeys.length > 0);
-    return onChain ? 0 : 1;
+    return (n.before === null ? 2 : 0) + (onChain ? 0 : 1);
   };
   return [...review.nodes].sort(
     (a, b) => rank(a) - rank(b) || count(b.added) + count(b.removed) - (count(a.added) + count(a.removed)) || compare(String(a.ref), String(b.ref)),

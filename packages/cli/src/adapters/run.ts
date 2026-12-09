@@ -5,6 +5,7 @@ import type { DbAccess, EndpointsFile, ExchangeDef, HttpCall, HttpClient, Mount,
 import { compare } from "../util.js";
 import { JS_EXT, parseSource, pascal } from "./ast.js";
 import { detectDb } from "./db.js";
+import { applyTableChanges } from "./db-columns.js";
 import { detectHttpCalls, detectHttpClientDrafts, detectImportedClientCalls, detectReExports } from "./http-calls.js";
 import { detectPages } from "./pages.js";
 import { extractQueueFlow } from "./queue-flow.js";
@@ -99,6 +100,8 @@ export function runAdapters(rel: string, content: string, ctx: AdapterContext): 
   part.dbAccess.push(...db.dbAccess);
   part.tables.push(...db.tables);
   part.models.push(...db.models);
+  part.tableChanges.push(...db.tableChanges);
+  part.modelColumns.push(...db.modelColumns);
   const queues = collectQueueOps(file, ctx);
   part.queues.push(...queues.resolved);
   part.queueDrafts.push(...queues.drafts);
@@ -498,16 +501,33 @@ export function finalizeEndpoints(repo: string, parts: EndpointsPart[], resolveI
   }
   const exact = uniqueTables(all.models, (m) => m);
   const lower = uniqueTables(all.models, (m) => m.toLowerCase());
+  const prismaFields = new Map<string, Record<string, string>>();
+  for (const c of all.modelColumns) if (c.fields && !prismaFields.has(c.table)) prismaFields.set(c.table, c.fields);
   const dbAccess = all.dbAccess.map((d) => resolveModelImport(d, modelsByFile, resolveImport)).map((a) => {
     if (a.table || !a.model) return a;
     const table = exact.get(a.model) ?? lower.get(a.model.toLowerCase());
     return table ? { ...a, table } : a;
+  }).map((a) => {
+    // 0.7 §2b: a Prisma access names fields; its columns are those fields' column names (relations dropped).
+    const fields = a.via === "prisma" && a.columns && a.table ? prismaFields.get(a.table) : undefined;
+    if (!fields) return a;
+    const { columns, ...rest } = a;
+    const mapped = columns!.filter((k) => Object.hasOwn(fields, k)).map((k) => fields[k]!);
+    return mapped.length ? { ...rest, columns: [...new Set(mapped)] } : rest;
   });
   const tables = new Map<string, TableDef>();
-  for (const t of all.tables) if (!tables.has(t.name)) tables.set(t.name, t);
-  for (const m of all.models) {
-    if (!tables.has(m.table)) tables.set(m.table, { name: m.table, file: m.file, line: 1, source: "model" });
+  for (const t of all.tables) {
+    const had = tables.get(t.name);
+    // 0.7: a definition whose columns are known wins over an earlier one whose are not (a `down()` re-create).
+    if (!had || (had.columns === undefined && t.columns !== undefined)) tables.set(t.name, t);
   }
+  for (const m of all.models) {
+    if (!tables.has(m.table)) {
+      const declared = all.modelColumns.find((c) => c.table === m.table && c.file === m.file);
+      tables.set(m.table, { name: m.table, file: m.file, line: 1, source: "model", ...(declared ? { columns: declared.columns } : {}) });
+    }
+  }
+  applyTableChanges(tables, all.tableChanges);
   const literalIndex = queueLiteralIndex(all.queueLiteralExports);
   const wrapperIndex = queueWrapperIndex(all.queueWrapperExports);
   // review round 2, item 2: `reExports` grouped by file once, and a (file, name) memo for each of the two

@@ -44,7 +44,7 @@ function githubPath(repoPath: string, file: string): string {
 
 /** The "Comment on GitHub" href, or `undefined` while it hashes or when the snapshot carries no `pr` /
  * `repoSlug` (review-maps-design §7: the link is hidden rather than built on a guess). */
-function useGithubHref(snapshot: SnapshotInfo | null, repoPath: string | undefined, file: string | undefined): string | undefined {
+export function useGithubHref(snapshot: SnapshotInfo | null, repoPath: string | undefined, file: string | undefined): string | undefined {
   const [href, setHref] = useState<string | undefined>(undefined);
   const pr = snapshot?.pr;
   const repoSlug = snapshot?.repoSlug;
