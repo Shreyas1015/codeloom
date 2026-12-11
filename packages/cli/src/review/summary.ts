@@ -422,7 +422,12 @@ export function buildStory(review: Review, c: SavedPrReview | undefined): Summar
   const deploy = review.deploy ?? { migrations: [], env: [] };
   return {
     checked: st !== undefined,
-    ...(typeof review.prTitle === "string" && review.prTitle !== "" ? { title: review.prTitle } : {}),
+    // Claude's title for people, else the PR's own (its description's title, else the first commit's subject).
+    ...(st?.title !== undefined && st.title.trim() !== ""
+      ? { title: st.title }
+      : typeof review.prTitle === "string" && review.prTitle !== ""
+        ? { title: review.prTitle }
+        : {}),
     ...(typeof review.prNumber === "number" ? { number: review.prNumber } : {}),
     ...(st?.problem !== undefined ? { problem: { text: st.problem.text, from: st.problem.from.map((id) => ({ id, label: labels.get(id) ?? id })) } } : {}),
     ...(st?.does !== undefined ? { does: st.does } : {}),

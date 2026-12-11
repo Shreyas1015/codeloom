@@ -265,7 +265,7 @@ export function savePrReview(start: string, input: unknown, opts: { now?: () => 
   if (data.story !== undefined) {
     const facts = loadStoryFacts(root, data.head);
     if (facts === null) throw dataError(`No story facts for head ${data.head}. Build the check packet again (it keeps them) and save the story then.`);
-    const checked = checkStory(data.story, facts);
+    const checked = checkStory(data.story, facts, data.whatItDoes !== undefined ? { whatItDoes: data.whatItDoes } : {});
     if (checked.problems.length > 0) {
       throw dataError(
         `The story was not saved: ${checked.problems.length} ${checked.problems.length === 1 ? "problem" : "problems"}. Fix every one and save again:\n` +

@@ -16,6 +16,7 @@ export const STORY_WORDS = {
   fieldExample: 12, fieldMeaning: 20, replyText: 25, replyLines: 30, errorMeaning: 20,
   tableAbout: 25,
   changedSentences: 2, changedWords: 40,
+  pageTitle: 10,
 } as const;
 
 /** C0/C1 control characters; `block` text may keep newlines and tabs. */
@@ -27,6 +28,8 @@ const Id = z.string().max(300);
 
 export const StorySchema = z
   .object({
+    title: line(300).optional()
+      .describe("The page's title: what this PR does for people, ≤ 10 plain words. No ticket keys (ABC-123), no commit prefix (feat(x):)."),
     problem: z.object({ text: z.array(line(800)).max(10), from: z.array(Id).max(20) }).strict().optional()
       .describe("What was painful before this PR: ≤ 3 sentences (one per item), ≤ 70 words, quoted from the sources in `from` (source ids, at least one)."),
     does: z.array(line(400)).max(10).optional().describe("What this PR does: 2–5 bullets of ≤ 20 plain words."),
@@ -82,6 +85,11 @@ const SNAKE = /\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b/g;
 const CAMEL = /\b[a-z]+[A-Z][A-Za-z0-9]*\b/g;
 const MEMBER = /\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(?/g;
 const CALL = /\(\)/g;
+/** Words only a developer uses: a plain-words field says what they mean instead. */
+const TECH_WORD = /\b(?:end-?points?|middlewares?|payloads?|idempoten(?:t|cy)|race[- ]safe|race conditions?|back-?channel|mutex(?:es)?|upserts?|refactor(?:s|ed|ing)?|regex(?:es)?|callbacks?|async|stack ?traces?)\b/gi;
+/** A ticket key (ABC-123) or a conventional-commit prefix (feat(auth):, fix:) — not a title for people. */
+const TICKET_KEY = /\b[A-Z][A-Z0-9]+-\d+\b/;
+const COMMIT_PREFIX = /^\s*(?:feat|fix|chore|docs|refactor|perf|test|build|ci|style|revert|release)(?:\([^)]*\))?!?:/i;
 
 /** A fact name that cannot pass as a plain word (it has a digit, an underscore, a dot or an inner capital): one of
  * those in the overview is code. A plain word ("invoices", "status") is never refused for being a name too. */
@@ -101,6 +109,7 @@ export function jargonIn(text: string, factNames: readonly string[]): string[] {
   for (const m of text.matchAll(MEMBER)) if (!/^(?:e\.g|i\.e|etc)\b/i.test(m[0]) && /[a-z]\.[a-zA-Z]{2,}/.test(m[0])) add(m[0]);
   if (CALL.test(text)) add("()");
   CALL.lastIndex = 0;
+  for (const m of text.matchAll(TECH_WORD)) add(m[0]);
   for (const n of factNames) {
     if (!looksLikeCode(n)) continue;
     const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -110,8 +119,9 @@ export function jargonIn(text: string, factNames: readonly string[]): string[] {
 }
 
 /** Every problem of `story` against `facts` (§3 checks 1–7), each tagged with its check, and the warnings of check 8.
+ * `extra.whatItDoes` (the line under the page's title, saved beside the story) is held to the plain words too.
  * An empty `problems` list means the story may be saved. */
-export function checkStory(story: Story, facts: StoryCheckFacts): { problems: string[]; warnings: string[] } {
+export function checkStory(story: Story, facts: StoryCheckFacts, extra: { whatItDoes?: string } = {}): { problems: string[]; warnings: string[] } {
   const problems: string[] = [];
   const warnings: string[] = [];
   const p = (check: string, where: string, what: string): void => {
@@ -149,6 +159,7 @@ export function checkStory(story: Story, facts: StoryCheckFacts): { problems: st
   }
 
   // 2. Coverage.
+  if (story.journey !== undefined && (story.title ?? "").trim() === "") p("coverage", "title", "give the page a title: what this PR does for people, ≤ 10 plain words");
   if (story.journey !== undefined) {
     const covered = new Set([...story.journey.flatMap((j) => j.apis), ...(story.notInJourney ?? []).filter((n) => n.why.trim() !== "").map((n) => n.api)]);
     for (const a of facts.apis) if (a.isNew && !covered.has(a.id)) p("coverage", "journey", `the new API ${q(a.id)} is in no journey step and not in notInJourney (add it to the step that calls it, or to notInJourney with why)`);
@@ -256,6 +267,11 @@ export function checkStory(story: Story, facts: StoryCheckFacts): { problems: st
     const bad = jargonIn(text, factNames);
     if (bad.length > 0) p("plain words", where, `say it without code words: ${bad.map(q).join(", ")}`);
   };
+  plain("title", story.title);
+  plain("whatItDoes", extra.whatItDoes);
+  if (story.title !== undefined && (TICKET_KEY.test(story.title) || COMMIT_PREFIX.test(story.title))) {
+    p("plain words", "title", "no ticket key or commit prefix: say what the PR does for people");
+  }
   (story.problem?.text ?? []).forEach((t, i) => plain(`problem.text[${i}]`, t));
   (story.does ?? []).forEach((t, i) => plain(`does[${i}]`, t));
   for (const [id, page] of Object.entries(story.apis ?? {})) plain(`apis.${id}.changed`, page.changed);
@@ -280,6 +296,7 @@ export function checkStory(story: Story, facts: StoryCheckFacts): { problems: st
     if (text.trim() === "") p("length", where, "is empty");
     else if (text.split("\n").length > max) p("length", where, `${text.split("\n").length} lines, at most ${max}`);
   };
+  len("title", story.title, W.pageTitle);
   if (story.problem) {
     count("problem.text (sentences)", story.problem.text.length, 1, W.problemSentences);
     story.problem.text.forEach((t, i) => len(`problem.text[${i}]`, t, W.problemWords));

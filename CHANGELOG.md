@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.1
+
+The PR page's title and the line under it read as plainly as the rest of the page.
+
+- **Claude writes the page's title.** `story.title`: what the PR does for people, at most 10 plain words. A ticket
+  key (`ABC-123`) or a commit prefix (`feat(x):`) is refused; with a journey the title is required. The page shows
+  it instead of the first commit's subject; without one it keeps the PR's own title.
+- **The line under the title is checked too.** `whatItDoes`, saved beside a story, is held to the same plain words
+  as the overview.
+- **Developer words count as code words.** In every plain-words field (title, whatItDoes, problem, does, journey,
+  an API's `changed`), words like endpoint, middleware, payload, idempotent, race-safe, race condition,
+  back-channel, upsert, refactor, callback and async are refused, named in the numbered list.
+
 ## 0.7.0 — 2026-12-09 (GitHub release and npm)
 
 The PR page tells the story of a PR: the problem it solves, the journey in plain words, then each API step by

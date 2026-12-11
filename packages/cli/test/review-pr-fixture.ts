@@ -174,6 +174,7 @@ export async function setUpInvoicesPr(): Promise<string> {
 /** A hand-written story of the invoices PR that passes every check of save_pr_review (0.7 §3). */
 export function invoicesStory(sources: string[]): Record<string, unknown> {
   return {
+    title: "Invoices in one step, and no lost changes",
     problem: { text: ["Customers asked for an invoice after every order, and the team typed each one by hand.", "Two changes to the same total at once lost the later one."], from: sources },
     does: ["Lets the shop create an invoice for a customer in one step", "Lets staff change an invoice total without losing a change made at the same time"],
     journey: [
