@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.1
+## 0.7.1 — 2026-12-11 (GitHub release and npm)
 
 The PR page's title and the line under it read as plainly as the rest of the page.
 
