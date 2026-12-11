@@ -194,6 +194,10 @@ B. Call \`pr_api\` with \`{ id, head: "${packet.head}" }\` for each API in \`ove
    with their columns, the request fields its code reads and the error codes it can send. Call \`pr_table\`
    \`{ name, head: "${packet.head}" }\` for a table whose columns you need to explain.
 C. Write \`story\` for someone who has never seen the code:
+   - \`title\`: the page's title, ≤ 10 plain words: what this PR does for people ("Customers pay an invoice
+     straight from the email"). Not the commit subject: no ticket key (ABC-123), no "feat(…):" prefix. Required
+     with a journey.
+   - \`whatItDoes\` (beside \`story\`, the line under the title): 1–2 sentences in the same plain words.
    - \`problem\`: { text: 1–3 sentences (≤ 70 words in all) on what was painful before this PR, from: [source ids] }.
      Only from the sources: quote or closely follow their words. No source says it: leave \`problem\` out (the page
      then asks for one) — never invent a problem.
@@ -205,8 +209,10 @@ C. Write \`story\` for someone who has never seen the code:
      this before (a spreadsheet, by hand, a step that lost data) — with \`beforeFrom\`: [the source ids it comes
      from]. No source says it: leave it out, never guess.
      Every new API must be in a step's apis, or in \`notInJourney\` [{ api, why }].
-   - PLAIN WORDS in problem, does and journey: no HTTP verbs (GET, POST…), no paths (/x/y), no file names, no
-     snake_case or camelCase names, no "()" and no table or column names. Say what the person sees and does.
+   - PLAIN WORDS in title, whatItDoes, problem, does and journey: no HTTP verbs (GET, POST…), no paths (/x/y), no
+     file names, no snake_case or camelCase names, no "()", no table or column names, and no developer words
+     (endpoint, middleware, payload, idempotent, race-safe, race condition, backchannel, upsert, refactor, callback,
+     async…). Say what the person sees and does.
    - \`groups\`: [{ name ("Opening the invoices screen"), note?, apis: [ids] }] in the order a person meets them.
    - \`apis\`: { "<api id>": { title (≤ 8 words), who (who calls it, ≤ 20 words), changed (only for an API that is
      not new, and then required: what this PR changes in it, 1–2 plain sentences, no code words), example?: { request: the request line

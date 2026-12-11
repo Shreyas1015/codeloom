@@ -57,7 +57,7 @@ describe("the story: packet overview, pr_api, pr_table and save_pr_review", () =
     expect(prompt).toContain("a header line only when it matters");
     expect(prompt).toContain("a meaning for EVERY column");
     expect(prompt).toContain("give it on every step a source supports");
-    expect(prompt).toContain("PLAIN WORDS in problem, does and journey");
+    expect(prompt).toContain("PLAIN WORDS in title, whatItDoes, problem, does and journey");
     expect(prompt).toContain("changed (only for an API that is\n     not new, and then required");
     expect(prompt).toContain("reply: { example?, text? } (one of them, always)");
     expect(prompt).toContain("may share the same short meaning");
